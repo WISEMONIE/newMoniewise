@@ -48,6 +48,11 @@ public class EnvelopeAutoTransferService {
     private final ProcessingTransferRecoveryScheduler transferRecoveryScheduler;
     private final MonnieCacheInvalidationService monnieCacheInvalidationService;
 
+    /** The customer's "Fee Cover": money set aside from the wallet to pay transfer charges. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private FeeReserveService feeReserveService;
+
     public EnvelopeAutoTransferService(
             EnvelopeAutoTransferRepository autoTransferRepository,
             EnvelopeRepository envelopeRepository,
@@ -203,9 +208,13 @@ public class EnvelopeAutoTransferService {
         BigDecimal totalFee = bankCharge.add(markupFee).add(stampDuty);
 
         BigDecimal walletBalance = wallet.getBalance() != null ? wallet.getBalance() : BigDecimal.ZERO;
-        if (walletBalance.compareTo(totalFee) < 0) {
-            logger.warn("Auto-transfer skipped for envelope {}: wallet cannot cover fees. Need ₦{}, have ₦{}",
-                    envelopeId, totalFee, walletBalance);
+        // Fee Cover exists to pay exactly these charges, so count it, the same
+        // way a manual transfer does. Only the free wallet balance used to be
+        // checked, so a transfer was skipped even with enough Fee Cover.
+        BigDecimal feeCover = feeCoverBalance(userId);
+        if (walletBalance.add(feeCover).compareTo(totalFee) < 0) {
+            logger.warn("Auto-transfer skipped for envelope {}: wallet and fee cover cannot cover fees. "
+                    + "Need ₦{}, wallet ₦{}, fee cover ₦{}", envelopeId, totalFee, walletBalance, feeCover);
             saveNotification(NotificationType.AUTO_TRANSFER_INSUFFICIENT_FUNDS, envelope,
                     Map.of("envelopeName", safeName(envelope),
                             "amount", String.format("%,.2f", amount),
@@ -225,6 +234,10 @@ public class EnvelopeAutoTransferService {
             return;
         }
 
+        // Same order as a manual transfer: Fee Cover pays first, the wallet the rest.
+        if (feeReserveService != null) {
+            feeReserveService.coverFeesFromReserve(userId, totalFee);
+        }
         walletService.deductTransferFee(userId, totalFee, bankCharge, markupFee);
 
         envelope.setRemainingAmount(envelope.getRemainingAmount().subtract(amount));
@@ -310,6 +323,14 @@ public class EnvelopeAutoTransferService {
 
         logger.info("Auto-transfer initiated: envelope={}, amount=₦{}, ref={}, recipient={}",
                 envelopeId, amount, reference, config.getAccountName());
+    }
+
+    private BigDecimal feeCoverBalance(Long userId) {
+        if (feeReserveService == null) {
+            return BigDecimal.ZERO;
+        }
+        com.moniewise.moniewise_backend.entity.FeeReserve reserve = feeReserveService.getReserve(userId);
+        return reserve == null || reserve.getBalance() == null ? BigDecimal.ZERO : reserve.getBalance();
     }
 
     public void notifyAutoTransferExhausted(Envelope envelope) {
