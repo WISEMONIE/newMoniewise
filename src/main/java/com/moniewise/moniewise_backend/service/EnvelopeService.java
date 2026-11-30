@@ -678,19 +678,9 @@ public class EnvelopeService {
                 periodStart = LocalDate.of(now.getYear(), hStartMonth, 1).atStartOfDay();
                 break;
             }
-            case "dynamic":
+            case "dynamic": {
                 @SuppressWarnings("unchecked")
                 List<String> rawDays = (List<String>) conditions.getOrDefault("days", List.of());
-                List<String> allowedDays = rawDays.stream()
-                        .map(String::toUpperCase)
-                        .toList();
-
-                String currentDay = now.getDayOfWeek().name();
-
-                if (!allowedDays.contains(currentDay)) {
-                    return BigDecimal.ZERO;
-                }
-
                 String timeStr = (String) conditions.getOrDefault("disbursementTime", "08:00");
                 LocalTime targetTime;
                 try {
@@ -698,14 +688,18 @@ public class EnvelopeService {
                 } catch (DateTimeParseException e) {
                     throw new IllegalArgumentException("Invalid disbursementTime format");
                 }
-
-                if (now.toLocalTime().isBefore(targetTime)) {
-                    return BigDecimal.ZERO;
+                // A release stays spendable until the next one, like weekly and
+                // interval envelopes. This used to return zero on every day that
+                // was not a release day, so money released on Sunday night could
+                // not be spent from Monday.
+                LocalDateTime dynamicStart = dynamicPeriodStart(now, rawDays, targetTime,
+                        envelope.getLastDisbursedAt(), budget.getStartDate());
+                if (dynamicStart == null) {
+                    return BigDecimal.ZERO; // nothing released yet
                 }
-
-//                String timeStr = (String) conditions.getOrDefault("disbursementTime", "08:00");
-                periodStart = now.toLocalDate().atTime(LocalTime.parse(timeStr));
+                periodStart = dynamicStart;
                 break;
+            }
             case "safe_lock":
             case "strict_lock":
             case "emergency":
@@ -1825,6 +1819,44 @@ public class EnvelopeService {
 
     private static BigDecimal nz(BigDecimal v) {
         return v == null ? BigDecimal.ZERO : v;
+    }
+
+    /**
+     * When the current spending window of a "dynamic" envelope began: the latest
+     * of its last actual release and the most recent scheduled release (a chosen
+     * weekday at the release time) since the budget started. Null when nothing
+     * has been released yet.
+     */
+    static LocalDateTime dynamicPeriodStart(LocalDateTime now, List<String> days, LocalTime releaseTime,
+                                            LocalDateTime lastDisbursedAt, LocalDate budgetStart) {
+        java.util.Set<String> allowed = new java.util.HashSet<>();
+        if (days != null) {
+            for (String d : days) {
+                if (d != null) {
+                    allowed.add(d.trim().toUpperCase(java.util.Locale.ROOT));
+                }
+            }
+        }
+        LocalDateTime scheduled = null;
+        for (int back = 0; back <= 7 && !allowed.isEmpty(); back++) {
+            LocalDate day = now.toLocalDate().minusDays(back);
+            LocalDateTime release = day.atTime(releaseTime);
+            if (allowed.contains(day.getDayOfWeek().name()) && !release.isAfter(now)) {
+                scheduled = release;
+                break;
+            }
+        }
+        if (scheduled != null && budgetStart != null && scheduled.toLocalDate().isBefore(budgetStart)) {
+            scheduled = null; // that release belongs to before this budget began
+        }
+        LocalDateTime actual = lastDisbursedAt != null && !lastDisbursedAt.isAfter(now) ? lastDisbursedAt : null;
+        if (scheduled == null) {
+            return actual;
+        }
+        if (actual == null) {
+            return scheduled;
+        }
+        return actual.isAfter(scheduled) ? actual : scheduled;
     }
 
     private boolean budgetStartsInFuture(Budget budget, LocalDateTime now) {
