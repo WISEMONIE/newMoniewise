@@ -248,6 +248,10 @@ public class WalletService {
         }
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.moniewise.moniewise_backend.repository.FeeReserveRepository feeReserveRepository;
+
+    /** Everything the customer holds: free wallet money, budgets, savings and the fee reserve. */
     @Transactional(readOnly = true)
     public BigDecimal getTotalHoldings(Long userId) {
         String cacheKey = TOTAL_HOLDINGS_PREFIX + userId;
@@ -269,7 +273,15 @@ public class WalletService {
         BigDecimal savingsTotal = savingsGoalRepository.sumBalanceByUserIdAndStatus(
                 userId, SavingsStatus.ACTIVE);
 
-        BigDecimal total = walletBalance.add(envelopeTotal).add(savingsTotal);
+        // The fee reserve ("Fee Cover") is the customer's money set aside from the
+        // wallet to pay transfer fees. It left the wallet balance, so it must be
+        // added back or the total is short by exactly that amount.
+        BigDecimal feeReserve = feeReserveRepository == null ? BigDecimal.ZERO
+                : feeReserveRepository.findByUserId(userId)
+                        .map(r -> r.getBalance() != null ? r.getBalance() : BigDecimal.ZERO)
+                        .orElse(BigDecimal.ZERO);
+
+        BigDecimal total = walletBalance.add(envelopeTotal).add(savingsTotal).add(feeReserve);
 
         try {
             redisTemplate.opsForValue().set(cacheKey, total.toPlainString(),
