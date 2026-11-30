@@ -21,7 +21,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
-import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.http.MediaType;
@@ -74,7 +73,10 @@ class AdminBudgetCancelIntegrationTest {
     @Autowired private JdbcTemplate jdbc;
 
     @MockBean private StringRedisTemplate redis;
-    @SpyBean private NotificationService notifications;
+    // A plain stand-in: it does nothing and records calls. (A spy had to be
+    // re-stubbed before every test while background work from the previous
+    // test was still calling it, which Mockito rejects at random.)
+    @MockBean private NotificationService notifications;
 
     private final Map<String, String> store = new ConcurrentHashMap<>();
 
@@ -96,8 +98,6 @@ class AdminBudgetCancelIntegrationTest {
                 Long.valueOf(store.merge(i.getArgument(0), "1", (a, b) -> String.valueOf(Long.parseLong(a) + 1))));
         when(redis.delete(anyString())).thenAnswer(i -> store.remove(i.<String>getArgument(0)) != null);
         when(redis.expire(anyString(), any(Duration.class))).thenReturn(true);
-        doNothing().when(notifications).sendAdminBroadcastEmail(anyString(), anyString(), anyString(), anyString(),
-                anyString(), anyString(), anyString(), isNull(), isNull());
     }
 
     private record Fixture(User user, Wallet wallet, Budget budget, Envelope envelope) {
