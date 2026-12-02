@@ -883,24 +883,24 @@ public class EnvelopeService {
         boolean createdToday = source.getCreatedAt().toLocalDate().isEqual(now.toLocalDate());
 
         switch (type) {
-            case "dynamic":
+            case "dynamic": {
+                // A release stays spendable until the next one; only block
+                // before the first release of this budget.
                 List<String> days = (List<String>) conditions.getOrDefault("days", List.of());
-                List<String> upperDays = days.stream().map(String::toUpperCase).collect(Collectors.toList());
-                String todayName = now.getDayOfWeek().name();
-
-                if (!upperDays.contains(todayName)) {
-                    throw new IllegalArgumentException("Dynamic transfers are only allowed on: " + days);
-                }
                 String timeStr = (String) conditions.getOrDefault("disbursementTime", "00:00");
+                LocalTime startTime;
                 try {
-                    LocalTime startTime = LocalTime.parse(timeStr);
-                    if (now.toLocalTime().isBefore(startTime)) {
-                        throw new IllegalArgumentException("Dynamic funds are locked until " + startTime);
-                    }
+                    startTime = LocalTime.parse(timeStr);
                 } catch (DateTimeParseException e) {
                     throw new IllegalArgumentException("Invalid time format");
                 }
+                if (!createdToday && dynamicPeriodStart(now, days, startTime, source.getLastDisbursedAt(),
+                        budget.getStartDate()) == null) {
+                    throw new IllegalArgumentException("Dynamic funds are locked until the first release on " + days
+                            + " at " + startTime);
+                }
                 break;
+            }
 
             case "daily":
                 if (conditions.containsKey("disbursementTime")) {
@@ -2264,24 +2264,14 @@ public class EnvelopeService {
                 }
             }
             else if ("dynamic".equals(type)) {
-                // 1. Day Check
+                // A release stays spendable until the next one. This used to
+                // show zero on every day that was not a release day.
                 List<String> rawDays = (List<String>) conditions.getOrDefault("days", List.of());
-                if (rawDays != null && !rawDays.isEmpty()) {
-                    List<String> allowedDays = rawDays.stream().map(String::toUpperCase).collect(Collectors.toList());
-                    String currentDay = now.getDayOfWeek().name();
-
-                    if (!allowedDays.contains(currentDay)) {
-                        return BigDecimal.ZERO; // Wrong Day -> HIDE MONEY
-                    }
-                }
-
-                // 2. Time Check
-                if (conditions.containsKey("disbursementTime")) {
-                    LocalTime startTime = LocalTime.parse((String) conditions.get("disbursementTime"));
-                    // If not created today AND time is early -> HIDE MONEY
-                    if (!createdToday && now.toLocalTime().isBefore(startTime)) {
-                        return BigDecimal.ZERO;
-                    }
+                LocalTime startTime = LocalTime.parse(
+                        String.valueOf(conditions.getOrDefault("disbursementTime", "00:00")));
+                if (!createdToday && dynamicPeriodStart(now, rawDays, startTime, envelope.getLastDisbursedAt(),
+                        budget.getStartDate()) == null) {
+                    return BigDecimal.ZERO; // nothing released yet
                 }
             }
         } catch (Exception e) {
