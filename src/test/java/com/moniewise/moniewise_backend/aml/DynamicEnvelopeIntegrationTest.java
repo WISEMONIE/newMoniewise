@@ -125,6 +125,21 @@ class DynamicEnvelopeIntegrationTest {
     }
 
     @Test
+    void theEnvelopeShowsItAndTheTransferRulesLetItGo() {
+        Envelope e = dynamicEnvelopeReleasedYesterday();
+        new org.springframework.transaction.support.TransactionTemplate(txManager).executeWithoutResult(s -> {
+            Envelope fresh = envelopes.findById(e.getId()).orElseThrow();
+            BigDecimal shown = org.springframework.test.util.ReflectionTestUtils.invokeMethod(envelopeService,
+                    "getSpendableBalance", fresh);
+            assertEquals(0, new BigDecimal("6000").compareTo(shown),
+                    "the app showed Remaining 0.00 on days that were not a release day");
+            // used to throw "Dynamic transfers are only allowed on: [SUNDAY]"
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(envelopeService, "validateTransferRules",
+                    fresh, fresh.getBudget(), LocalDateTime.now(ZoneId.of("Africa/Lagos")));
+        });
+    }
+
+    @Test
     void theDashboardTotalIncludesTheFeeReserve() {
         dynamicEnvelopeReleasedYesterday(); // wallet 200, budgeted 18,000
         jdbc.update("INSERT INTO fee_reserves (user_id, balance, initial_amount, estimated_total_fees, shortfall, "
