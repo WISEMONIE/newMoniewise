@@ -11,6 +11,7 @@ import com.moniewise.moniewise_backend.service.ActivationJourneyNudgeService;
 import com.moniewise.moniewise_backend.service.BadgeAwardService;
 import com.moniewise.moniewise_backend.service.EnvelopeAutoTransferService;
 import com.moniewise.moniewise_backend.service.EnvelopeService;
+import com.moniewise.moniewise_backend.service.ReleaseCopy;
 import com.moniewise.moniewise_backend.service.IntervalReleaseRules;
 import com.moniewise.moniewise_backend.service.WeeklyReleaseRules;
 import com.moniewise.moniewise_backend.service.FeeReserveService;
@@ -672,6 +673,58 @@ public class BudgetLifeCycleManager {
 //        refreshDynamicTasks(today);
     }
     // ========================================================================
+    /**
+     * About 3 hours before a release, tell the user what is still left to
+     * spend: "₦1,200 left in Transport" / "Spend it by 11 PM, or it moves to
+     * later releases." Once per release, only from ₦500, never for daily plans.
+     */
+    @Scheduled(cron = "0 */10 * * * ?", zone = "Africa/Lagos")
+    @Transactional
+    public void remindLeftoverBeforeRelease() {
+        LocalDateTime now = fetchCurrentDateTimeFromDatabase();
+        int queued = 0;
+        for (Envelope envelope : envelopeRepository.findReleasingBetween(now, now.plus(ReleaseCopy.REMINDER_LEAD))) {
+            try {
+                if (queueLeftoverReminder(envelope, now)) {
+                    queued++;
+                }
+            } catch (Exception e) {
+                logger.warn("Leftover reminder skipped for envelope {}: {}", envelope.getId(), e.getMessage());
+            }
+        }
+        if (queued > 0) {
+            logger.info("Queued {} leftover reminders before release", queued);
+        }
+    }
+
+    boolean queueLeftoverReminder(Envelope envelope, LocalDateTime now) {
+        Budget budget = envelope.getBudget();
+        if (budget == null || budget.getStatus() != BudgetStatus.ACTIVE || budget.getUser() == null
+                || Boolean.TRUE.equals(envelope.getIsAutomated()) || envelope.getConditions() == null) {
+            return false;
+        }
+        LocalDateTime next = envelope.getNextDisbursementAt();
+        String plan = String.valueOf(envelope.getConditions().getOrDefault("type", ""));
+        BigDecimal left = Optional.ofNullable(envelope.getRemainingAmount()).orElse(BigDecimal.ZERO)
+                .subtract(Optional.ofNullable(envelope.getHeldAmount()).orElse(BigDecimal.ZERO));
+        if (!ReleaseCopy.dueForReminder(plan, left, next, now)) {
+            return false;
+        }
+        LocalDateTime windowStart = next.minus(ReleaseCopy.REMINDER_LEAD).minusMinutes(30);
+        if (outboxEventRepository.existsByEnvelopeIdAndEventTypeAndCreatedAtAfter(
+                envelope.getId(), NotificationType.DISBURSEMENT_REMINDER.name(), windowStart)) {
+            return false; // already reminded for this release
+        }
+        String name = envelope.getName() != null ? envelope.getName() : "your envelope";
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("envelopeName", name);
+        payload.put("__title", ReleaseCopy.reminderTitle(name, left));
+        payload.put("__message", ReleaseCopy.reminderMessage(next));
+        outboxEventRepository.save(buildOutboxEvent(NotificationType.DISBURSEMENT_REMINDER,
+                budget.getUser().getId(), budget.getId(), envelope.getId(), payload));
+        return true;
+    }
+
     // 🛑 FIXED SPAM: SEPARATE DAILY CRON FOR BUDGET WARNINGS (Runs at 9:00 AM)
     // ========================================================================
     @Scheduled(cron = "0 0 9 * * ?", zone = "Africa/Lagos")
@@ -1389,6 +1442,15 @@ public class BudgetLifeCycleManager {
                 if (!lastRelease) {
                     payload.put("nextAmount", String.format("%,.2f", limit));
                 }
+            }
+            // Short words: "Transport: ₦6,000 is ready" / "Spend it by Sun, Dec 6, 11 PM."
+            try {
+                String name = envelope.getName() != null ? envelope.getName() : "Envelope";
+                payload.put("__title", ReleaseCopy.releasedTitle(name, amountToDisburse));
+                payload.put("__message", ReleaseCopy.releasedMessage(
+                        calculateNextDisbursementTime(envelope), budget.getEndDate()));
+            } catch (Exception e) {
+                logger.warn("Release words for envelope {} fell back to the default: {}", envelope.getId(), e.getMessage());
             }
 
             outboxEventsToSave.add(buildOutboxEvent(

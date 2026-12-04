@@ -75,6 +75,10 @@ public interface OutboxEventRepository extends JpaRepository<OutboxEvent, Long> 
     /** Count of events in a given status — used for dead-letter (FAILED) visibility. */
     long countByStatus(String status);
 
+    /** One leftover reminder per release: was one already queued for this envelope since then? */
+    boolean existsByEnvelopeIdAndEventTypeAndCreatedAtAfter(Long envelopeId, String eventType,
+                                                            java.time.LocalDateTime after);
+
     @Modifying
     @Query("""
         UPDATE OutboxEvent e
