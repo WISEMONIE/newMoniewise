@@ -888,13 +888,12 @@ public class AiInsightService {
                     continue;
                 }
 
-                String message = disbursementReached
-                    ? envelope.getName() + " has reached disbursement time. NGN "
-                        + formatMoney(availableAmount) + " is ready to spend from " + budget.getName() + "."
-                    : budget.getName() + " has NGN " + formatMoney(availableAmount)
-                        + " available now in " + envelope.getName() + ".";
+                // Short words: "Transport: ₦6,000 is ready" / "Spend it by Sun, Dec 6, 11 PM."
+                LocalDateTime spendBy = envelope.getNextDisbursementAt() != null
+                        && envelope.getNextDisbursementAt().isAfter(now) ? envelope.getNextDisbursementAt() : null;
+                String message = ReleaseCopy.releasedMessage(spendBy, budget.getEndDate());
                 ActionCandidate candidate = baseCandidate(
-                    "Spend from " + envelope.getName(),
+                    ReleaseCopy.releasedTitle(envelope.getName(), availableAmount),
                     message,
                     "Go to " + envelope.getName(),
                     "review_active_budget",
