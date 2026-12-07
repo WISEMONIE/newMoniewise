@@ -371,10 +371,15 @@ public class UserService implements UserDetailsService {
     }
 
     /**
-     * Create or Update the Transaction PIN.
+     * Sets the first transaction PIN, stored as a BCrypt hash. A user who
+     * already has one must use Change PIN or Forgot PIN, so a signed-in
+     * session alone can never replace it.
      */
     @Transactional
     public void createTransactionPin(User user, String pin, String confirmPin) {
+        if (hasPin(user)) {
+            throw new IllegalArgumentException("You already have a PIN. Use Change PIN to update it.");
+        }
         validateNewPin(pin, confirmPin);
         user.setTransactionPin(passwordEncoder.encode(pin));
         userRepository.save(user);
