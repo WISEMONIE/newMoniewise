@@ -82,6 +82,9 @@ class WalletOpeningFeeBoundaryTest {
                 monnieCacheInvalidationService,
                 feeReserveService,
                 revenueClassificationService);
+        // Spring injects WalletService into itself so saveOpenedWallet runs in
+        // its own transaction. Built by hand here, it points at itself.
+        org.springframework.test.util.ReflectionTestUtils.setField(walletService, "self", walletService);
     }
 
     @Test
@@ -106,8 +109,8 @@ class WalletOpeningFeeBoundaryTest {
         account.put("bank", "Rubies MFB");
         account.put("providerName", "RUBIES");
 
-        when(walletRepository.existsByUser(user)).thenReturn(false);
-        when(walletRepository.save(any(Wallet.class))).thenAnswer(invocation -> {
+        when(userRepository.getReferenceById(9L)).thenReturn(user);
+        when(walletRepository.saveAndFlush(any(Wallet.class))).thenAnswer(invocation -> {
             Wallet saved = invocation.getArgument(0);
             if (saved.getId() == null) {
                 saved.setId(44L);
