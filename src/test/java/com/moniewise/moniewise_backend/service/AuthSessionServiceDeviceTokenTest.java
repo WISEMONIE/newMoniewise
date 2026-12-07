@@ -5,11 +5,11 @@ import org.mockito.invocation.Invocation;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
@@ -38,8 +38,14 @@ class AuthSessionServiceDeviceTokenTest {
         assertEquals("ANDROID", invoke(targets.get(0), "devicePlatform"));
     }
 
+    /**
+     * Push tokens belong to the phone, not the login (a7a4282, V52): clearing
+     * a session's token must not switch off the phone's device token, or the
+     * customer misses money alerts. Firebase-rejected tokens are the only
+     * ones switched off (clearDeadFcmToken).
+     */
     @Test
-    void clearSessionFcmTokenByValueDeactivatesOnlyTheCurrentDeviceToken() throws Exception {
+    void clearSessionFcmTokenByValueClearsTheSessionButKeepsTheDeviceToken() throws Exception {
         Fixture fixture = new Fixture();
         Object user = instance("com.moniewise.moniewise_backend.entity.User");
         invoke(user, "setId", 77L);
@@ -58,16 +64,33 @@ class AuthSessionServiceDeviceTokenTest {
                 "samuel@example.com", "session-1", null);
 
         assertEquals("phone-token", removedToken);
-        assertTrue(wasInvoked(
-                        fixture.userDeviceTokenRepository,
-                        "deactivateByUserIdAndFcmToken",
-                        77L,
-                        "phone-token",
-                        LocalDateTime.class,
-                        "CLIENT_REMOVED_TOKEN"),
-                "current device token should be deactivated");
+        assertNull(invoke(session, "getFcmToken"), "the session no longer holds the token");
+        assertTrue(wasInvoked(fixture.authSessionRepository, "save", session));
+        assertTrue(wasNeverInvoked(fixture.userDeviceTokenRepository, "deactivateByUserIdAndFcmToken"),
+                "the phone keeps getting pushes");
+        assertTrue(wasNeverInvoked(fixture.userDeviceTokenRepository, "deactivateByUserIdAndSessionId"));
         assertTrue(wasNeverInvoked(fixture.userRepository, "clearFcmTokenByToken"),
                 "session token removal must not globally clear the legacy fallback");
+    }
+
+    @Test
+    void aDifferentTokenLeavesTheSessionAlone() throws Exception {
+        Fixture fixture = new Fixture();
+        Object user = instance("com.moniewise.moniewise_backend.entity.User");
+        invoke(user, "setId", 77L);
+        Object session = instance("com.moniewise.moniewise_backend.entity.AuthSession");
+        invoke(session, "setUser", user);
+        invoke(session, "setFcmToken", "phone-token");
+        when(invoke(fixture.authSessionRepository, "findByUserEmailAndSessionIdAndRevokedFalse",
+                "samuel@example.com", "session-1"))
+                .thenReturn(Optional.of(session));
+
+        Object removedToken = invoke(fixture.service, "clearSessionFcmTokenByValue",
+                "samuel@example.com", "session-1", "other-phone");
+
+        assertNull(removedToken);
+        assertEquals("phone-token", invoke(session, "getFcmToken"));
+        assertTrue(wasNeverInvoked(fixture.authSessionRepository, "save"));
     }
 
     private static Object instance(String className) throws Exception {
