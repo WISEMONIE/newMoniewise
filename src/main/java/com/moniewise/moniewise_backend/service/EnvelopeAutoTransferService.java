@@ -37,6 +37,9 @@ public class EnvelopeAutoTransferService {
 
     private static final Logger logger = LoggerFactory.getLogger(EnvelopeAutoTransferService.class);
 
+    /** The app sends people without a PIN to More, then Security & Privacy. */
+    public static final String NO_PIN_MESSAGE = "Create a transaction PIN first.";
+
     private final EnvelopeAutoTransferRepository autoTransferRepository;
     private final EnvelopeRepository envelopeRepository;
     private final UserService userService;
@@ -80,6 +83,9 @@ public class EnvelopeAutoTransferService {
     public AutoTransferResponse setupAutoTransfer(Long envelopeId, AutoTransferSetupRequest request, String email) {
         User user = userService.findByEmail(email);
 
+        if (!userService.hasPin(user)) {
+            throw new IllegalArgumentException(NO_PIN_MESSAGE);
+        }
         if (!userService.verifyTransactionPin(user, request.getTransactionPin())) {
             throw new IllegalArgumentException("Invalid transaction PIN");
         }
