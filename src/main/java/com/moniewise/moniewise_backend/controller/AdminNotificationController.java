@@ -64,6 +64,27 @@ public class AdminNotificationController {
         return ResponseEntity.ok(blogService.uploadPushImage(file));
     }
 
+    /**
+     * Checks a pasted picture link and returns our own copy: downloaded,
+     * confirmed to be a JPG, PNG or GIF, and shrunk under 1 MB so Android
+     * shows it. A GIF also gets a still frame ("stillUrl") for Android.
+     */
+    @PostMapping("/image-link")
+    public java.util.Map<String, Object> imageLink(@RequestBody java.util.Map<String, String> body) {
+        String url = body == null ? null : body.get("url");
+        if (url == null || url.isBlank()) {
+            throw new IllegalArgumentException("Paste a picture link");
+        }
+        var prepared = pushImages.prepare(url.trim(), null);
+        java.util.Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("url", prepared.imageUrl());
+        result.put("stillUrl", prepared.stillImageUrl());
+        return result;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.moniewise.moniewise_backend.service.PushImageService pushImages;
+
     /** How many people "all users" reaches, and how many of them can get a push. */
     @org.springframework.web.bind.annotation.GetMapping("/audience")
     public java.util.Map<String, Object> audience(
