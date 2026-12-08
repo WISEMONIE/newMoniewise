@@ -1,5 +1,7 @@
 package com.moniewise.moniewise_backend.service;
 
+import com.moniewise.moniewise_backend.dto.response.WithdrawableEnvelopesResponse;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.moniewise.moniewise_backend.config.BudgetLifeCycleManager;
 import com.moniewise.moniewise_backend.config.GenericNotificationEvent;
@@ -36,7 +38,9 @@ import java.math.RoundingMode;
 import java.time.*;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1863,6 +1867,103 @@ public class EnvelopeService {
         return budget != null
                 && budget.getStartDate() != null
                 && now.toLocalDate().isBefore(budget.getStartDate());
+    }
+
+    /**
+     * The Withdraw screen: every envelope in the user's active budgets with
+     * what can go to a bank right now, worked out by the same checks a
+     * transfer makes (release rules, then the period limit). One call, so the
+     * screen never waits on one request per envelope.
+     */
+    @Transactional
+    public WithdrawableEnvelopesResponse getWithdrawableEnvelopes(String email) {
+        User user = userService.findByEmail(email);
+        LocalDateTime now = fetchCurrentDateTimeFromDatabase();
+        List<WithdrawableEnvelopesResponse.Item> items = new ArrayList<>();
+        WithdrawableEnvelopesResponse.Upcoming upcoming = null;
+
+        List<Budget> budgets = new ArrayList<>(budgetRepository.findByUserIdWithEnvelopes(user.getId()));
+        budgets.sort(Comparator.comparing(Budget::getStartDate,
+                Comparator.nullsLast(Comparator.naturalOrder())));
+        for (Budget budget : budgets) {
+            boolean active = budget.getStatus() == BudgetStatus.ACTIVE && !budgetStartsInFuture(budget, now);
+            boolean waiting = budget.getStatus() == BudgetStatus.SCHEDULED
+                    || (budget.getStatus() == BudgetStatus.ACTIVE && budgetStartsInFuture(budget, now));
+            if (waiting && upcoming == null) {
+                upcoming = new WithdrawableEnvelopesResponse.Upcoming(
+                        budget.getId(), budget.getName(), budget.getStartDate());
+            }
+            if (!active || budget.getEnvelopes() == null) {
+                continue;
+            }
+            for (Envelope envelope : budget.getEnvelopes()) {
+                items.add(withdrawableItem(envelope, budget, email, now));
+            }
+        }
+        // Money you can take now first, biggest first; then what opens soonest.
+        items.sort(Comparator
+                .comparing((WithdrawableEnvelopesResponse.Item i) -> i.available().signum() > 0 && !i.autoTransfer())
+                .reversed()
+                .thenComparing(WithdrawableEnvelopesResponse.Item::available, Comparator.reverseOrder())
+                .thenComparing(WithdrawableEnvelopesResponse.Item::opensAt,
+                        Comparator.nullsLast(Comparator.naturalOrder())));
+        return new WithdrawableEnvelopesResponse(items, upcoming);
+    }
+
+    private WithdrawableEnvelopesResponse.Item withdrawableItem(
+            Envelope envelope, Budget budget, String email, LocalDateTime now) {
+        Map<String, Object> conditions = envelope.getConditions();
+        String type = conditions == null ? "" : String.valueOf(conditions.getOrDefault("type", ""));
+        BigDecimal available;
+        try {
+            validateTransferRules(envelope, budget, now);
+            available = safeAmount(getRemainingLimit(envelope, email));
+        } catch (RuntimeException locked) {
+            available = BigDecimal.ZERO;
+        }
+        if (available.compareTo(BigDecimal.ONE) < 0) {
+            available = BigDecimal.ZERO;
+        }
+        LocalDateTime opensAt = null;
+        if (available.signum() == 0) {
+            opensAt = unlockTime(envelope, conditions, type);
+            if (opensAt != null && !opensAt.isAfter(now)) {
+                opensAt = null;
+            }
+        }
+        return new WithdrawableEnvelopesResponse.Item(
+                envelope.getId(),
+                envelope.getName(),
+                type,
+                budget.getId(),
+                budget.getName(),
+                budget.getStartDate(),
+                budget.getEndDate(),
+                available,
+                safeAmount(envelope.getTotalRemainingAmount()),
+                opensAt,
+                Boolean.TRUE.equals(envelope.getIsAutomated()));
+    }
+
+    /** When a locked envelope opens: the end of a savings lock, or the next release. */
+    private LocalDateTime unlockTime(Envelope envelope, Map<String, Object> conditions, String type) {
+        if ("strict_lock".equalsIgnoreCase(type) || "safe_lock".equalsIgnoreCase(type)) {
+            if (envelope.getMaturedAt() != null) {
+                return envelope.getMaturedAt();
+            }
+            try {
+                if (conditions != null && conditions.containsKey("lockStartDate")
+                        && conditions.containsKey("lockDurationDays")) {
+                    return LocalDate.parse(String.valueOf(conditions.get("lockStartDate")))
+                            .plusDays(Integer.parseInt(String.valueOf(conditions.get("lockDurationDays"))))
+                            .atStartOfDay();
+                }
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+            return null;
+        }
+        return envelope.getNextDisbursementAt();
     }
 
     @Transactional
