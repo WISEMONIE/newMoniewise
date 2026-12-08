@@ -56,6 +56,33 @@ class AdminPushIntegrationTest {
     @Autowired private JdbcTemplate jdbc;
 
     @MockBean private FirebaseMessaging firebase;
+    @MockBean private com.moniewise.moniewise_backend.service.PushImageFetcher pictureDownloads;
+    @MockBean private com.moniewise.moniewise_backend.service.PushImageStore pictureStore;
+
+    private static final String SAVED = "https://firebasestorage.googleapis.com/v0/b/wisemonie/o/push%2Fimages%2Fpasted.jpg?alt=media&token=s";
+
+    /** A photo over 1 MB, like the ones Android silently drops. */
+    private static byte[] bigPhoto() throws Exception {
+        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(2000, 1000, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.util.Random r = new java.util.Random(3);
+        for (int y = 0; y < 1000; y++) {
+            for (int x = 0; x < 2000; x++) {
+                img.setRGB(x, y, r.nextInt());
+            }
+        }
+        javax.imageio.ImageWriter w = javax.imageio.ImageIO.getImageWritersByFormatName("jpeg").next();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (var ios = javax.imageio.ImageIO.createImageOutputStream(out)) {
+            w.setOutput(ios);
+            var p = w.getDefaultWriteParam();
+            p.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+            p.setCompressionQuality(0.95f);
+            w.write(null, new javax.imageio.IIOImage(img, null, null), p);
+        }
+        byte[] bytes = out.toByteArray();
+        assertTrue(bytes.length > 1024 * 1024, "over 1 MB: " + bytes.length);
+        return bytes;
+    }
 
     /** Production's session rules (V6 + V66), as in AmlIntegrationTest. */
     @org.junit.jupiter.api.BeforeEach
@@ -265,5 +292,58 @@ class AdminPushIntegrationTest {
         mvc.perform(post("/admin/notifications/special").with(user("ops@example.test").roles("ADMIN"))
                         .contentType(MediaType.APPLICATION_JSON).content(request))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void aPastedBigPictureIsShrunkAndSentAsOurOwnCopy() throws Exception {
+        when(firebase.send(any(Message.class))).thenReturn("projects/x/messages/10");
+        String pasted = "https://th.bing.test/th/id/R.99e0?pid=ImgRaw";
+        when(pictureDownloads.fetch(pasted))
+                .thenReturn(new com.moniewise.moniewise_backend.service.PushImageFetcher.Download(bigPhoto(), "image/jpeg"));
+        ArgumentCaptor<byte[]> saved = ArgumentCaptor.forClass(byte[].class);
+        when(pictureStore.save(saved.capture(), eq("image/jpeg"), anyString())).thenReturn(SAVED);
+        User customer = customerWithPhone();
+
+        mvc.perform(post("/admin/notifications/special").with(user("ops@example.test").roles("ADMIN"))
+                        .contentType(MediaType.APPLICATION_JSON).content(body(customer.getEmail(), pasted)))
+                .andExpect(status().isOk());
+
+        assertTrue(saved.getValue().length <= 900 * 1024, "small enough for Android: " + saved.getValue().length);
+        com.google.gson.JsonObject msg = com.google.gson.JsonParser.parseString(sentJson(customer)).getAsJsonObject();
+        assertEquals(SAVED, msg.getAsJsonObject("android").getAsJsonObject("notification").get("image").getAsString(),
+                "Android gets our small copy, not the pasted link");
+        assertEquals(SAVED, msg.getAsJsonObject("apns").getAsJsonObject("fcm_options").get("image").getAsString());
+        assertEquals(SAVED, msg.getAsJsonObject("data").get("imageUrl").getAsString());
+        assertEquals(SAVED, jdbc.queryForObject("SELECT image_url FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                String.class, customer.getId()), "the in-app list uses the same copy");
+        assertEquals(SAVED, history.findTop100ByOrderByCreatedAtDesc().get(0).getImageUrl(), "so does History");
+    }
+
+    @Test
+    void checkingALinkGivesOurCopyOrSaysWhatIsWrong() throws Exception {
+        var admin = user("ops@example.test").roles("ADMIN");
+        when(pictureDownloads.fetch("https://example.test/page"))
+                .thenReturn(new com.moniewise.moniewise_backend.service.PushImageFetcher.Download(
+                        "<html><body>hi</body></html>".getBytes(), "text/html"));
+        mvc.perform(post("/admin/notifications/image-link").with(admin)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"url\":\"https://example.test/page\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(
+                        "That link opens a web page, not a picture. Open the picture itself, then copy its link."));
+
+        when(pictureDownloads.fetch("https://example.test/photo.jpg"))
+                .thenReturn(new com.moniewise.moniewise_backend.service.PushImageFetcher.Download(bigPhoto(), "image/jpeg"));
+        when(pictureStore.save(any(), eq("image/jpeg"), anyString())).thenReturn(SAVED);
+        mvc.perform(post("/admin/notifications/image-link").with(admin)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"url\":\"https://example.test/photo.jpg\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.url").value(SAVED));
+
+        mvc.perform(post("/admin/notifications/image-link").with(admin)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"url\":\"http://example.test/a.png\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/admin/notifications/image-link").with(user("someone@example.test").roles("USER"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"url\":\"https://example.test/photo.jpg\"}"))
+                .andExpect(status().isForbidden());
     }
 }
