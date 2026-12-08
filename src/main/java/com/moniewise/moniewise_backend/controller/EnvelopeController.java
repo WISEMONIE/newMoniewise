@@ -1,5 +1,7 @@
 package com.moniewise.moniewise_backend.controller;
 
+import com.moniewise.moniewise_backend.dto.response.WithdrawableEnvelopesResponse;
+
 import com.moniewise.moniewise_backend.dto.ExternalTransferQuoteRequest;
 import com.moniewise.moniewise_backend.dto.ExternalTransferQuoteResponse;
 import com.moniewise.moniewise_backend.dto.request.EnvelopeRequest;
@@ -144,6 +146,12 @@ public class EnvelopeController {
        EnvelopeResponse response = envelopeService.createEnvelope(request, email, false);
        return new ResponseEntity<>(response, HttpStatus.CREATED);
    }
+
+    /** The Withdraw screen: every envelope with what can go to a bank right now. */
+    @GetMapping("/withdrawable")
+    public ResponseEntity<WithdrawableEnvelopesResponse> getWithdrawableEnvelopes(Authentication authentication) {
+        return ResponseEntity.ok(envelopeService.getWithdrawableEnvelopes(authentication.getName()));
+    }
 
     // Get Envelope
     @GetMapping("/{envelopeId}")
