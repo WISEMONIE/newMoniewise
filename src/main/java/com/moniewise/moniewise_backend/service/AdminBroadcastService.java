@@ -130,6 +130,10 @@ public class AdminBroadcastService {
                 return alreadySent(earlier.get());
             }
         }
+        // A pasted link becomes our own copy, under 1 MB, so Android shows it.
+        PushImageService.Prepared picture = pushImages.prepare(imageUrl, stillImageUrl);
+        imageUrl = picture.imageUrl();
+        stillImageUrl = picture.stillImageUrl();
         AdminBroadcast row = newHistory(type, title, message, imageUrl, ctaLabel, ctaUrl, sendFcm,
                 sendEmail, includeTestAccounts, allUsers, request, adminEmail);
         row.setRequestKey(requestKey);
@@ -293,6 +297,9 @@ public class AdminBroadcastService {
 
     @org.springframework.beans.factory.annotation.Autowired
     private com.moniewise.moniewise_backend.repository.AdminBroadcastRepository broadcastHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private PushImageService pushImages;
 
     /** Saved before sending, so even a send that fails part-way shows in the history. */
     private AdminBroadcast newHistory(NotificationType type, String title, String message, String imageUrl,
