@@ -215,6 +215,18 @@ List<UserSummary> searchUsers(@Param("query") String query, Pageable pageable);
             """, nativeQuery = true)
     List<User> findIncompleteSignups();
 
+    /** People who joined since {@code since} and have never had a budget: the welcome gift group. */
+    @Query(value = """
+            SELECT u.*
+            FROM users u
+            WHERE u.created_at >= :since
+              AND u.is_deleted = false
+              AND u.test_account = false
+              AND NOT EXISTS (SELECT 1 FROM budgets b WHERE b.user_id = u.id)
+            ORDER BY u.id ASC
+            """, nativeQuery = true)
+    List<User> findWelcomeGiftCandidates(@Param("since") LocalDateTime since);
+
     /**
      * Verified users with a ready wallet, no active budget, and an empty wallet.
      * This is the gentle "your wallet is ready, start with a plan" audience.

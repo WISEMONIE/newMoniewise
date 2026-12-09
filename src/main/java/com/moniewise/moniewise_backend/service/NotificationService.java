@@ -263,7 +263,7 @@ public class NotificationService {
             case PRE_DISBURSEMENT, DISBURSEMENT_REMINDER, POSITIVE_NUDGE, BUDGET_ENGAGEMENT_NUDGE,
                     SALARY_WEEK_NUDGE, POST_SALARY_NUDGE, MID_MONTH_NUDGE,
                     SPECIAL_OCCASION_NUDGE, BIRTHDAY_NUDGE,
-                    SIGNUP_RETURN_NUDGE, ONBOARDING_REMINDER, WELCOME,
+                    SIGNUP_RETURN_NUDGE, ONBOARDING_REMINDER, WELCOME, WELCOME_GIFT,
                     BUDGET_CREATION_FEE, ENVELOPE_CREATED -> false; // <--- Added here!
 
             // âœ… SAVE TO INBOX (Financial / Important)
@@ -1049,7 +1049,7 @@ public class NotificationService {
                     BUDGET_ENGAGEMENT_NUDGE,
                     SALARY_WEEK_NUDGE, POST_SALARY_NUDGE, MID_MONTH_NUDGE,
                     SPECIAL_OCCASION_NUDGE, BIRTHDAY_NUDGE, HOW_TO_USE_WISEMONIE,
-                    SIGNUP_RETURN_NUDGE, ONBOARDING_REMINDER,
+                    SIGNUP_RETURN_NUDGE, ONBOARDING_REMINDER, WELCOME_GIFT, WELCOME_GIFT_CLAIMED,
                     SCHEDULED_MAINTENANCE, SPECIAL_ANNOUNCEMENT,
                     WELCOME -> NotificationPriority.MEDIUM;
             default -> NotificationPriority.LOW;

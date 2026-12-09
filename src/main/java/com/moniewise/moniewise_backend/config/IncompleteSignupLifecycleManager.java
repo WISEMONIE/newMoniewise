@@ -78,6 +78,9 @@ public class IncompleteSignupLifecycleManager {
     private static final String COMPLETE_PROFILE_ROUTE = "/complete_profile/";
     private static final long PUSH_TTL_SECONDS = 7_200L;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.moniewise.moniewise_backend.service.WelcomeGiftService welcomeGift;
+
     private final UserRepository userRepository;
     private final NotificationService notificationService;
     private final AuthSessionService authSessionService;
@@ -212,6 +215,11 @@ public class IncompleteSignupLifecycleManager {
         for (User user : incomplete) {
             long hoursSinceSignup = ChronoUnit.HOURS.between(user.getCreatedAt(), LocalDateTime.now());
             if (hoursSinceSignup < 1) {
+                continue;
+            }
+            // The welcome gift pushes (5 in 30 days) replace these 2-hourly
+            // pushes for anyone who can still claim the gift. Emails go on.
+            if (welcomeGift != null && welcomeGift.offerFor(user, LocalDateTime.now()).isPresent()) {
                 continue;
             }
             try {

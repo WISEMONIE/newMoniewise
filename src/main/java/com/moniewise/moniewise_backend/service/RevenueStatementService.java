@@ -32,8 +32,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.annotation.Propagation;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
@@ -91,6 +89,7 @@ public class RevenueStatementService {
     private final RevenueClassificationService revenueClassificationService;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
+    private final TransactionTemplate readOnlyTemplate;
     private final boolean healEnabled;
     private final LocalDate healAfter;
     private final int lookbackDays;
@@ -125,6 +124,8 @@ public class RevenueStatementService {
         this.revenueClassificationService = revenueClassificationService;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.readOnlyTemplate = new TransactionTemplate(transactionManager);
+        this.readOnlyTemplate.setReadOnly(true);
         this.healEnabled = healEnabled;
         this.healAfter = parseHealAfter(healAfter);
         this.lookbackDays = Math.max(1, lookbackDays);
@@ -134,8 +135,12 @@ public class RevenueStatementService {
 
     /**
      * Admin preview. Does not heal, does not store a run, and does not move the cursor.
+     *
+     * <p>No method-wide transaction: a database connection is borrowed only for
+     * each short step, never while Rubies is being called. A method-wide
+     * scope (even NOT_SUPPORTED) kept one connection from the first query to
+     * the end of the run, through the slow statement download.
      */
-    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Map<String, Object> runReport() {
         return run(LocalDate.now(LAGOS), false, false);
     }
@@ -143,7 +148,6 @@ public class RevenueStatementService {
     /**
      * Scheduled and admin run. Healing follows the configuration flag.
      */
-    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Map<String, Object> runScheduled() {
         return run(LocalDate.now(LAGOS), true, healEnabled);
     }
@@ -192,8 +196,11 @@ public class RevenueStatementService {
         for (Map<String, Object> raw : statement.get().lines()) {
             lines.add(RevenueStatementMatcher.parse(raw));
         }
-        BooksLookup lookup = new BooksLookup(windowStart, windowEnd);
-        Report classified = RevenueStatementMatcher.classify(lines, lookup, openingFee, healAfter);
+        // Every record check in one short read-only transaction: one
+        // connection, no network calls while it is held.
+        LocalDate lookupStart = windowStart;
+        Report classified = readOnlyTemplate.execute(status -> RevenueStatementMatcher.classify(
+                lines, new BooksLookup(lookupStart, windowEnd), openingFee, healAfter));
 
         Set<String> healedKeys = new LinkedHashSet<>();
         int healFailed = 0;

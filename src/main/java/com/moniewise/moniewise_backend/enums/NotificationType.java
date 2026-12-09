@@ -69,6 +69,8 @@ public enum NotificationType {
 
     // ── Onboarding recovery ────────────────────────────────────────────────
     ONBOARDING_REMINDER,
+    WELCOME_GIFT,
+    WELCOME_GIFT_CLAIMED,
 
     // ── Envelope auto-transfer ────────────────────────────────────────────
     AUTO_TRANSFER_SUCCESS,
