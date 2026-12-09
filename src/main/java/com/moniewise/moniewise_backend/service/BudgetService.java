@@ -72,6 +72,10 @@ public class BudgetService {
     private final FeeReserveService feeReserveService;
     private final ReferralService referralService;
 
+    /** Field-injected so tests that build BudgetService by hand need no change. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WelcomeGiftService welcomeGift;
+
     /** Short-lived cache for read-heavy GET /budgets/{id}/envelopes calls. */
     private static final String ENVELOPES_CACHE_PREFIX = "envelopes:";
     private static final long ENVELOPES_CACHE_TTL_SECS = 30;
@@ -932,6 +936,8 @@ public class BudgetService {
         budget.setCreatedAt(now);
         budget.setRemainingAmount(originalAmount);       // Initially full amount
 
+        // Counted before the save: the first budget claims the welcome gift.
+        boolean firstBudget = budgetRepository.countByUserId(user.getId()) == 0;
         Budget savedBudget = budgetRepository.save(budget);
 
         // Create envelopes — deferScheduling=true so we batch-create scheduled tasks below
@@ -1006,6 +1012,9 @@ public class BudgetService {
             referralService.consumeCredit(user.getId(), savedBudget.getId(), referralCredit);
         }
         referralService.onBudgetFunded(user.getId());
+        if (firstBudget && welcomeGift != null) {
+            welcomeGift.onFirstBudgetCreated(user.getId(), durationDays);
+        }
 
         boolean isScheduled = savedBudget.getStatus() == BudgetStatus.SCHEDULED;
 

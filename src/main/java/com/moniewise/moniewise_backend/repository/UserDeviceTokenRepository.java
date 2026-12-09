@@ -77,6 +77,46 @@ public interface UserDeviceTokenRepository extends JpaRepository<UserDeviceToken
                                        @Param("deactivatedAt") LocalDateTime deactivatedAt,
                                        @Param("reason") String reason);
 
+    /**
+     * A phone has one live token. When it registers a new one, its older
+     * tokens stop getting pushes, whichever account they were saved under.
+     */
+    @Modifying
+    @Query("""
+            UPDATE UserDeviceToken t
+            SET t.active = false,
+                t.deactivatedAt = :deactivatedAt,
+                t.deactivationReason = :reason
+            WHERE t.active = true
+              AND t.deviceId = :deviceId
+              AND t.fcmToken <> :keepToken
+            """)
+    int deactivateOtherTokensOnDevice(@Param("deviceId") String deviceId,
+                                      @Param("keepToken") String keepToken,
+                                      @Param("deactivatedAt") LocalDateTime deactivatedAt,
+                                      @Param("reason") String reason);
+
+    /**
+     * One sign-in is one phone. A new token in the same sign-in replaces the
+     * old one, for app builds that sent no device id.
+     */
+    @Modifying
+    @Query("""
+            UPDATE UserDeviceToken t
+            SET t.active = false,
+                t.deactivatedAt = :deactivatedAt,
+                t.deactivationReason = :reason
+            WHERE t.active = true
+              AND t.user.id = :userId
+              AND t.sessionId = :sessionId
+              AND t.fcmToken <> :keepToken
+            """)
+    int deactivateOtherTokensInSession(@Param("userId") Long userId,
+                                       @Param("sessionId") String sessionId,
+                                       @Param("keepToken") String keepToken,
+                                       @Param("deactivatedAt") LocalDateTime deactivatedAt,
+                                       @Param("reason") String reason);
+
     @Modifying
     @Query("""
             UPDATE UserDeviceToken t
