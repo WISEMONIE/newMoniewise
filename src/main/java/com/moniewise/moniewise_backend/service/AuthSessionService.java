@@ -13,10 +13,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -25,6 +27,14 @@ public class AuthSessionService {
     private static final Logger logger = LoggerFactory.getLogger(AuthSessionService.class);
 
     private static final int DEAD_TOKEN_STRIKE_THRESHOLD = 3;
+
+    /** Most phones one push goes to. */
+    static final int MAX_PUSH_DEVICES = 3;
+
+    /** A phone not seen for this long is skipped when the customer has a newer one. */
+    static final int STALE_AFTER_DAYS = 30;
+
+    static final String REPLACED_ON_DEVICE = "REPLACED_ON_DEVICE";
 
     private final AuthSessionRepository authSessionRepository;
     private final UserRepository userRepository;
@@ -172,26 +182,62 @@ public class AuthSessionService {
                 .toList();
     }
 
+    /**
+     * The phones a push goes to. One token per phone (the newest), at most
+     * {@link #MAX_PUSH_DEVICES} phones, newest first. A phone not seen for
+     * {@link #STALE_AFTER_DAYS} days is skipped, unless it is the only one the
+     * customer has, so a customer who stopped opening the app can still be
+     * reached. Session tokens and the old User.fcmToken are used only when
+     * there is no device token at all.
+     */
     @Transactional(readOnly = true)
     public List<PushTarget> getActivePushTargets(Long userId) {
         Map<String, PushTarget> targets = new LinkedHashMap<>();
+        Set<String> phones = new HashSet<>();
+        LocalDateTime staleBefore = LocalDateTime.now().minusDays(STALE_AFTER_DAYS);
 
         for (UserDeviceToken token : userDeviceTokenRepository.findActiveByUserId(userId)) {
-            addTarget(targets, token.getFcmToken(), token.getDevicePlatform());
+            if (targets.size() >= MAX_PUSH_DEVICES) {
+                break;
+            }
+            String value = normalizeToken(token.getFcmToken());
+            if (value == null) {
+                continue;
+            }
+            boolean stale = token.getLastSeenAt() != null && token.getLastSeenAt().isBefore(staleBefore);
+            if (stale && !targets.isEmpty()) {
+                continue;
+            }
+            String phone = phoneKey(token);
+            if (phone != null && !phones.add(phone)) {
+                continue; // an older token of a phone already in the list
+            }
+            addTarget(targets, value, token.getDevicePlatform());
         }
+        if (!targets.isEmpty()) {
+            return List.copyOf(targets.values());
+        }
+
         for (AuthSession session : authSessionRepository.findActivePushSessionsByUserId(userId)) {
             addTarget(targets, session.getFcmToken(), session.getDevicePlatform());
         }
-
-        String fallbackToken = userRepository.findFcmTokenById(userId);
-        boolean hadTargetsBefore = !targets.isEmpty();
-        addTarget(targets, fallbackToken, null);
-
-        if (!hadTargetsBefore && !targets.isEmpty()) {
-            logger.warn("[FCM] User {} reachable only via legacy User.fcmToken — migrate to UserDeviceToken.", userId);
+        if (targets.isEmpty()) {
+            addTarget(targets, userRepository.findFcmTokenById(userId), null);
+            if (!targets.isEmpty()) {
+                logger.warn("[FCM] User {} reachable only via legacy User.fcmToken — migrate to UserDeviceToken.", userId);
+            }
         }
-
         return List.copyOf(targets.values());
+    }
+
+    private static String phoneKey(UserDeviceToken token) {
+        if (token.getDeviceId() != null && !token.getDeviceId().isBlank()) {
+            return "device:" + token.getDeviceId().trim();
+        }
+        if (token.getSessionId() != null && !token.getSessionId().isBlank()) {
+            return "session:" + token.getSessionId().trim();
+        }
+        return null;
     }
 
     @Transactional
@@ -255,6 +301,15 @@ public class AuthSessionService {
         deviceToken.setPushLastFailureAt(null);
         deviceToken.setPushLastFailureCode(null);
         userDeviceTokenRepository.save(deviceToken);
+
+        // The same phone's older tokens stop getting pushes, so one phone
+        // shows one copy of each message.
+        if (deviceId != null) {
+            userDeviceTokenRepository.deactivateOtherTokensOnDevice(deviceId, token, now, REPLACED_ON_DEVICE);
+        }
+        if (sessionId != null && !sessionId.isBlank()) {
+            userDeviceTokenRepository.deactivateOtherTokensInSession(user.getId(), sessionId, token, now, REPLACED_ON_DEVICE);
+        }
     }
 
     private void deactivateDeviceToken(Long userId, String token, String reason) {
