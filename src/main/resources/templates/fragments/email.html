@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<!--
+  Shared parts of every Wisemonie email: the brand bar, the sign-off and the footer.
+  Built with tables and inline styles so it looks the same in Gmail, Outlook and Apple Mail.
+-->
+<head th:fragment="head(title)">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <meta name="supported-color-schemes" content="light">
+  <title th:text="${title}">Wisemonie</title>
+</head>
+<body>
+
+<!-- Brand bar: logo on the left, the promise on the right -->
+<tr th:fragment="header">
+  <td style="background:#0A3A3C;padding:16px 18px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+      <tr>
+        <td align="left" valign="middle">
+          <img th:src="${logoUrl}" src="https://wisemonie-backend.onrender.com/images/email_logo.png"
+               alt="Wisemonie" height="22" style="display:block;height:22px;width:auto;border:0;">
+        </td>
+        <td align="right" valign="middle"
+            style="color:#D9FB63;font-size:11px;font-weight:700;letter-spacing:0.2px;">Give every naira a job</td>
+      </tr>
+    </table>
+  </td>
+</tr>
+
+<!-- Sign-off, e.g. "With love," / "Stay safe," -->
+<p th:fragment="signoff(line)" style="margin:24px 0 0;font-size:16px;line-height:1.6;color:#475467;">
+  <span th:text="${line}">With love,</span><br>
+  <span style="color:#101828;font-weight:700;">The Wisemonie team &#128154;</span>
+</p>
+
+<!-- One clear button -->
+<table th:fragment="button(label, url)" role="presentation" cellpadding="0" cellspacing="0" border="0"
+       style="margin:8px 0 26px;">
+  <tr>
+    <td style="border-radius:999px;background:#1F9E89;background-image:linear-gradient(90deg,#C6F36B,#2ECC71 50%,#1FB58F);">
+      <a th:href="${url}" href="#" th:text="${label}"
+         style="display:inline-block;padding:14px 28px;font-size:15px;font-weight:800;color:#FFFFFF;text-decoration:none;border-radius:999px;">Open Wisemonie</a>
+    </td>
+  </tr>
+</table>
+
+<!-- Store buttons, for emails whose next step happens in the app -->
+<table th:fragment="storeButtons" role="presentation" cellpadding="0" cellspacing="0" border="0"
+       style="margin:8px 0 26px;">
+  <tr>
+    <td style="border-radius:999px;background:#1F9E89;background-image:linear-gradient(90deg,#C6F36B,#2ECC71 50%,#1FB58F);">
+      <a th:href="${androidPlayStoreUrl != null ? androidPlayStoreUrl : 'https://play.google.com/store/apps/details?id=com.wisemonie'}"
+         href="https://play.google.com/store/apps/details?id=com.wisemonie"
+         style="display:inline-block;padding:13px 22px;font-size:14px;font-weight:800;color:#FFFFFF;text-decoration:none;border-radius:999px;">Get it on Google Play</a>
+    </td>
+    <td th:if="${iosAppStoreUrl != null and !#strings.isEmpty(iosAppStoreUrl)}" style="padding-left:8px;">
+      <a th:href="${iosAppStoreUrl}" href="#"
+         style="display:inline-block;padding:12px 20px;font-size:14px;font-weight:800;color:#0A3A3C;text-decoration:none;border:1.5px solid #0A3A3C;border-radius:999px;">App Store</a>
+    </td>
+  </tr>
+</table>
+
+<!-- Footer: banking partner, download bar, links, why you got this -->
+<th:block th:fragment="footer(reason)">
+<tr>
+  <td style="padding:26px 0 0;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+      <tr>
+        <td align="center" style="background:#F2FAF6;padding:12px 16px;font-size:12px;color:#344054;">
+          <span style="font-weight:700;color:#0A3A3C;">Banking partner:</span> Rubies Microfinance Bank
+        </td>
+      </tr>
+      <tr>
+        <td style="background:#0A3A3C;padding:16px 18px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+              <td style="color:#FFFFFF;font-size:13px;font-weight:700;">Download the app</td>
+              <td align="right">
+                <a th:href="${androidPlayStoreUrl != null ? androidPlayStoreUrl : 'https://play.google.com/store/apps/details?id=com.wisemonie'}"
+                   href="https://play.google.com/store/apps/details?id=com.wisemonie"
+                   style="display:inline-block;margin-left:6px;padding:7px 11px;border:1px solid #2E6B67;border-radius:8px;color:#FFFFFF;font-size:11px;font-weight:700;text-decoration:none;">Google Play</a>
+                <a th:if="${iosAppStoreUrl != null and !#strings.isEmpty(iosAppStoreUrl)}" th:href="${iosAppStoreUrl}" href="#"
+                   style="display:inline-block;margin-left:6px;padding:7px 11px;border:1px solid #2E6B67;border-radius:8px;color:#FFFFFF;font-size:11px;font-weight:700;text-decoration:none;">App Store</a>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </td>
+</tr>
+<tr>
+  <td align="center" style="padding:20px 12px 0;font-size:13px;line-height:1.8;color:#667085;">
+    <a href="mailto:wisemoniehelpdesk@gmail.com" style="color:#1F9E89;text-decoration:none;">Help</a> &nbsp;&middot;&nbsp;
+    <a href="https://instagram.com/wisemonie_app" style="color:#1F9E89;text-decoration:none;">Instagram</a> &nbsp;&middot;&nbsp;
+    <a href="https://x.com/wisemonie_app" style="color:#1F9E89;text-decoration:none;">X</a> &nbsp;&middot;&nbsp;
+    <a href="https://tiktok.com/@wisemonie_app" style="color:#1F9E89;text-decoration:none;">TikTok</a> &nbsp;&middot;&nbsp;
+    <a href="https://whatsapp.com/channel/0029Vb6kU683bbUy3azQF047" style="color:#1F9E89;text-decoration:none;">WhatsApp</a>
+  </td>
+</tr>
+<tr>
+  <td align="center" style="padding:10px 18px 0;font-size:12px;line-height:1.6;color:#98A2B3;">
+    <span th:text="${reason}">You are receiving this because you have a Wisemonie account.</span><br>
+    &copy; <span th:text="${T(java.time.Year).now().getValue()}">2026</span> Wisemonie. All rights reserved.
+  </td>
+</tr>
+</th:block>
+
+</body>
+</html>
