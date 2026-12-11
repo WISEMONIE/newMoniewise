@@ -979,6 +979,7 @@ public class NotificationService {
             case AUTO_TRANSFER_FAILED -> "Auto-Transfer Failed ❌";
             case AUTO_TRANSFER_INSUFFICIENT_FUNDS -> "Auto-Transfer Skipped ⚠️";
             case ADMIN_RECONCILIATION_ALERT -> "Reconciliation Alert";
+            case ADMIN_STUCK_TRANSFER -> "Transfer needs checking";
             case SERVICE_OUTAGE -> "Service Alert";
             case SCHEDULED_MAINTENANCE -> "Scheduled Maintenance";
             case SPECIAL_ANNOUNCEMENT -> "Wisemonie Update";
@@ -1040,7 +1041,8 @@ public class NotificationService {
                     AUTO_TRANSFER_SUCCESS, AUTO_TRANSFER_FAILED, AUTO_TRANSFER_INSUFFICIENT_FUNDS,
                     SERVICE_OUTAGE,
                     ADMIN_PAYEELORD_LOW_BALANCE,
-                    ADMIN_RECONCILIATION_ALERT -> NotificationPriority.HIGH;
+                    ADMIN_RECONCILIATION_ALERT,
+                    ADMIN_STUCK_TRANSFER -> NotificationPriority.HIGH;
 
             case BUDGET_LIMIT_WARNING, BUDGET_END_SOON, BUDGET_ENDING_SOON, BUDGET_ENDS_TODAY,
                     PRE_DISBURSEMENT, DISBURSEMENT_REMINDER,

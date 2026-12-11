@@ -741,9 +741,61 @@ public class WalletService {
     private static final String RUBIES_BANK_CODE = "090175";
     private static final String RUBIES_BANK_NAME = "Rubies MFB";
 
-    @Transactional
+    /**
+     * Wallet-to-wallet transfer. Bank-backed transfers run in three steps so no database
+     * connection is held while the bank answers:
+     *   1. short transaction: check, debit the sender, record a PENDING log;
+     *   2. bank call, outside any transaction;
+     *   3. short transaction: record the result (COMPLETED, or refund and FAILED).
+     * Transfers between internal wallets need no bank call and finish in step 1.
+     */
     public void transferFromWalletToUser(com.moniewise.moniewise_backend.dto.request.WalletP2PTransferRequest request,
                                          String senderEmail) {
+        PendingWalletP2P pending = tx().execute(status -> startWalletP2P(request, senderEmail));
+        if (pending == null) {
+            return; // internal transfer, already complete
+        }
+
+        String providerReference;
+        try {
+            PaymentGateway gateway = paymentGatewayResolver.resolveByProviderName(
+                    com.moniewise.moniewise_backend.psp.rubies.RubiesGateway.PROVIDER_NAME);
+            providerReference = gateway.initiateTransferWithContext(
+                    pending.senderWalletRef(),
+                    pending.senderName(),
+                    RUBIES_BANK_CODE,
+                    RUBIES_BANK_NAME,
+                    pending.recipientWalletRef(),
+                    pending.recipientName(),
+                    pending.amount(),
+                    pending.reference(),
+                    "Wisemonie Wallet P2P: " + pending.senderName() + " to " + pending.recipientName()
+            );
+        } catch (RuntimeException ex) {
+            tx().executeWithoutResult(status -> failWalletP2P(pending, ex));
+            String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
+            if (rawCause.contains("insufficient float") || rawCause.contains("not enough float")
+                    || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
+                throw new RuntimeException(
+                        "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
+            }
+            throw ex;
+        }
+
+        tx().executeWithoutResult(status -> completeWalletP2P(pending, providerReference));
+    }
+
+    /** What step 2 and 3 need from step 1. Plain values only, no database objects. */
+    record PendingWalletP2P(Long senderId, Long recipientId, BigDecimal amount, String reference,
+                            String senderWalletRef, String recipientWalletRef,
+                            String senderName, String recipientName, String description,
+                            LocalDateTime createdAt) {
+        String debitLogRef()  { return "WP2P-RB-DB-" + reference; }
+    }
+
+    /** Step 1. Returns null when the transfer needed no bank call and is already complete. */
+    PendingWalletP2P startWalletP2P(com.moniewise.moniewise_backend.dto.request.WalletP2PTransferRequest request,
+                                    String senderEmail) {
         BigDecimal amount = request.getAmount();
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Amount must be positive");
@@ -777,104 +829,145 @@ public class WalletService {
         LocalDateTime now = LocalDateTime.now();
         String senderName = resolveDisplayName(sender);
         String recipientName = resolveDisplayName(recipient);
-
-        boolean rubiesBacked = isRubiesBacked(sender, recipient);
-        String providerReference = null;
-        String logRefPrefix = "WP2P-DB-";
-        String logCrRefPrefix = "WP2P-CR-";
-        String logProviderName = null;
-
-        if (rubiesBacked) {
-            Wallet recipientWallet = getWalletByUserId(recipient.getId());
-            String p2pReference = "WP2P-RB-" + sender.getId() + "-" + System.currentTimeMillis();
-
-            PaymentGateway gateway = paymentGatewayResolver.resolveByProviderName(
-                    com.moniewise.moniewise_backend.psp.rubies.RubiesGateway.PROVIDER_NAME);
-            try {
-                providerReference = gateway.initiateTransferWithContext(
-                        senderWallet.getProviderWalletRef(),
-                        senderName,
-                        RUBIES_BANK_CODE,
-                        RUBIES_BANK_NAME,
-                        recipientWallet.getProviderWalletRef(),
-                        recipientName,
-                        amount,
-                        p2pReference,
-                        "Wisemonie Wallet P2P: " + senderName + " to " + recipientName
-                );
-            } catch (RuntimeException ex) {
-                senderWallet.setBalance(senderWallet.getBalance().add(amount));
-                walletRepository.save(senderWallet);
-
-                String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
-                if (rawCause.contains("insufficient float") || rawCause.contains("not enough float")
-                        || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                    throw new RuntimeException(
-                            "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
-                }
-                throw ex;
-            }
-
-            logRefPrefix = "WP2P-RB-DB-";
-            logCrRefPrefix = "WP2P-RB-CR-";
-            logProviderName = com.moniewise.moniewise_backend.psp.rubies.RubiesGateway.PROVIDER_NAME;
-
-        } else {
-            fundWallet(recipient.getId(), amount, null, true);
-        }
-
-        String baseRef = providerReference != null && !providerReference.isBlank()
-                ? providerReference
-                : recipient.getId() + "-" + System.currentTimeMillis();
-
         String description = request.getNote() != null && !request.getNote().isBlank()
                 ? request.getNote()
                 : "Transfer to " + recipientName;
 
-        TransactionLog senderLog = TransactionLog.builder()
+        if (isRubiesBacked(sender, recipient)) {
+            Wallet recipientWallet = getWalletByUserId(recipient.getId());
+            PendingWalletP2P pending = new PendingWalletP2P(
+                    sender.getId(), recipient.getId(), amount,
+                    sender.getId() + "-" + System.currentTimeMillis(),
+                    senderWallet.getProviderWalletRef(), recipientWallet.getProviderWalletRef(),
+                    senderName, recipientName, description, now);
+
+            // Visible to the sender straight away; settled in step 3.
+            transactionLogRepository.save(TransactionLog.builder()
+                    .userId(sender.getId())
+                    .counterpartyUserId(recipient.getId())
+                    .amount(amount.negate())
+                    .fee(BigDecimal.ZERO)
+                    .transactionType(TransactionType.WALLET_TO_USER)
+                    .status(TransactionStatus.PENDING)
+                    .reference(pending.debitLogRef())
+                    .providerName(com.moniewise.moniewise_backend.psp.rubies.RubiesGateway.PROVIDER_NAME)
+                    .description(description)
+                    .createdAt(now)
+                    .build());
+            monnieCacheInvalidationService.evictUserAfterCommit(sender.getId());
+            return pending;
+        }
+
+        // Internal wallets: no bank involved, finish here in the same short transaction.
+        fundWallet(recipient.getId(), amount, null, true);
+        String baseRef = recipient.getId() + "-" + System.currentTimeMillis();
+
+        transactionLogRepository.save(TransactionLog.builder()
                 .userId(sender.getId())
                 .counterpartyUserId(recipient.getId())
                 .amount(amount.negate())
                 .fee(BigDecimal.ZERO)
                 .transactionType(TransactionType.WALLET_TO_USER)
                 .status(TransactionStatus.COMPLETED)
-                .reference(logRefPrefix + baseRef)
-                .providerName(logProviderName)
-                .providerReference(providerReference)
+                .reference("WP2P-DB-" + baseRef)
                 .description(description)
                 .createdAt(now)
-                .build();
-        transactionLogRepository.save(senderLog);
+                .build());
 
-        TransactionLog recipientLog = TransactionLog.builder()
+        transactionLogRepository.save(TransactionLog.builder()
                 .userId(recipient.getId())
                 .counterpartyUserId(sender.getId())
                 .amount(amount)
                 .fee(BigDecimal.ZERO)
                 .transactionType(TransactionType.USER_TO_USER)
                 .status(TransactionStatus.COMPLETED)
-                .reference(logCrRefPrefix + baseRef)
-                .providerName(logProviderName)
-                .providerReference(providerReference)
+                .reference("WP2P-CR-" + baseRef)
                 .description("Received from " + senderName)
                 .createdAt(now)
-                .build();
-        transactionLogRepository.save(recipientLog);
+                .build());
 
-        if (!rubiesBacked) {
-            notificationService.sendNotification(
-                    recipient.getId().toString(),
-                    senderName + " sent you ₦" + String.format("%,.2f", amount),
-                    NotificationType.WALLET_DEPOSIT,
-                    null, null, "VIEW_WALLET", "/dashboard"
-            );
-        }
+        notificationService.sendNotification(
+                recipient.getId().toString(),
+                senderName + " sent you ₦" + String.format("%,.2f", amount),
+                NotificationType.WALLET_DEPOSIT,
+                null, null, "VIEW_WALLET", "/dashboard"
+        );
 
         monnieCacheInvalidationService.evictUserAfterCommit(sender.getId());
         monnieCacheInvalidationService.evictUserAfterCommit(recipient.getId());
+        logger.info("[Wallet-P2P] ₦{} transferred from user {} to user {} (rubies=false)",
+                amount, sender.getId(), recipient.getId());
+        return null;
+    }
 
-        logger.info("[Wallet-P2P] ₦{} transferred from user {} to user {} (rubies={})",
-                amount, sender.getId(), recipient.getId(), rubiesBacked);
+    /** Step 3, bank accepted: settle the sender's log and add the recipient's. */
+    void completeWalletP2P(PendingWalletP2P p, String providerReference) {
+        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.debitLogRef())
+                .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.debitLogRef()));
+        if (debit.getStatus() != TransactionStatus.PENDING) {
+            return; // already settled
+        }
+        // Same references as before the split, now that the bank's session id is known.
+        String baseRef = providerReference != null && !providerReference.isBlank()
+                ? providerReference : p.reference();
+        debit.setStatus(TransactionStatus.COMPLETED);
+        debit.setReference("WP2P-RB-DB-" + baseRef);
+        debit.setProviderReference(providerReference);
+        transactionLogRepository.save(debit);
+
+        transactionLogRepository.save(TransactionLog.builder()
+                .userId(p.recipientId())
+                .counterpartyUserId(p.senderId())
+                .amount(p.amount())
+                .fee(BigDecimal.ZERO)
+                .transactionType(TransactionType.USER_TO_USER)
+                .status(TransactionStatus.COMPLETED)
+                .reference("WP2P-RB-CR-" + baseRef)
+                .providerName(com.moniewise.moniewise_backend.psp.rubies.RubiesGateway.PROVIDER_NAME)
+                .providerReference(providerReference)
+                .description("Received from " + p.senderName())
+                .createdAt(p.createdAt())
+                .build());
+
+        monnieCacheInvalidationService.evictUserAfterCommit(p.senderId());
+        monnieCacheInvalidationService.evictUserAfterCommit(p.recipientId());
+        logger.info("[Wallet-P2P] ₦{} transferred from user {} to user {} (rubies=true)",
+                p.amount(), p.senderId(), p.recipientId());
+    }
+
+    /** Step 3, bank refused: give the money back and mark the log FAILED. */
+    void failWalletP2P(PendingWalletP2P p, RuntimeException cause) {
+        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.debitLogRef()).orElse(null);
+        if (debit != null && debit.getStatus() != TransactionStatus.PENDING) {
+            return; // already settled; never refund twice
+        }
+        Wallet wallet = walletRepository.findByUserIdForUpdate(p.senderId())
+                .orElseThrow(() -> new IllegalStateException("Wallet not found for refund"));
+        wallet.setBalance(wallet.getBalance().add(p.amount()));
+        walletRepository.save(wallet);
+
+        if (debit != null) {
+            debit.setStatus(TransactionStatus.FAILED);
+            debit.setDescription(p.description() + " | Failed, refunded");
+            transactionLogRepository.save(debit);
+        }
+        monnieCacheInvalidationService.evictUserAfterCommit(p.senderId());
+        logger.warn("[Wallet-P2P] Bank refused ₦{} from user {}; refunded. cause={}",
+                p.amount(), p.senderId(), cause.getMessage());
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+
+    @Autowired
+    void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.transactionTemplate = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate tx() {
+        if (transactionTemplate == null) {
+            throw new IllegalStateException("Transaction manager not set");
+        }
+        return transactionTemplate;
     }
 
     private boolean isRubiesBacked(User sender, User recipient) {
@@ -1384,7 +1477,11 @@ public class WalletService {
     private String safeString(Object value) {
         return value == null ? "" : value.toString().trim();
     }
-    @Transactional
+    /**
+     * No transaction around the bank calls: read, ask the bank (name check and update),
+     * then save the four bank fields in one short transaction on a fresh copy of the
+     * wallet, so a balance change made meanwhile is never overwritten.
+     */
     public Wallet updateSettlementAccount(Long userId, UpdateBankDetailsRequest request) {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new IllegalArgumentException("User not found"));
@@ -1407,14 +1504,18 @@ public class WalletService {
             throw new RuntimeException("Payment provider rejected the bank details.");
         }
 
-        wallet.setSettlementAccountNumber(request.getAccountNumber());
-        wallet.setSettlementBankCode(request.getBankCode());
-        wallet.setSettlementBankName(request.getBankName());
-        wallet.setSettlementAccountName(resolvedAccountName);
+        Wallet saved = tx().execute(status -> {
+            Wallet fresh = walletRepository.findByUserIdForUpdate(userId)
+                    .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
+            fresh.setSettlementAccountNumber(request.getAccountNumber());
+            fresh.setSettlementBankCode(request.getBankCode());
+            fresh.setSettlementBankName(request.getBankName());
+            fresh.setSettlementAccountName(resolvedAccountName);
+            return walletRepository.save(fresh);
+        });
 
         logger.info("Successfully updated settlement account for user {}", user.getEmail());
-
-        return walletRepository.save(wallet);
+        return saved;
     }
 
     public Withdrawal processWithdrawal(Long userId, WithdrawalRequest request) {
