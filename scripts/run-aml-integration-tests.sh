@@ -39,11 +39,12 @@ export DATABASE_URL="jdbc:postgresql://localhost:$PORT/amlit" DATABASE_USERNAME=
 export GOOGLE_AUTHORIZATION_URI=http://x GOOGLE_CLIENT_ID=x GOOGLE_CLIENT_SECRET=x GOOGLE_JWK_SET_URI=http://x
 export GOOGLE_REDIRECT_URI=http://x GOOGLE_SCOPE=email GOOGLE_TOKEN_URI=http://x GOOGLE_USER_INFO_URI=http://x
 export GOOGLE_USER_NAME_ATTRIBUTE=sub JWT_EXPIRATION=3600000
-export JWT_SECRET="$(openssl rand -base64 48)"
+# Hex is valid base64 and never starts with "/" (Git Bash would rewrite that as a C:/ path).
+export JWT_SECRET="$(openssl rand -hex 48)"
 export MAIL_FROM=aml-it@example.test MAIL_HOST=localhost MAIL_PORT=2525 MAIL_USERNAME=x MAIL_PASSWORD=x
 export SECUREWAVE_BASE_URL=http://x SECUREWAVE_BUSINESS_ID=x SECUREWAVE_PUBLIC_KEY=x SECUREWAVE_SECRET_KEY=x
 export TWILIO_ACCOUNT_SID=ACx TWILIO_AUTH_TOKEN=x TWILIO_PHONE_NUMBER=+10000000000
 export RUBIES_API_KEY=not-a-real-key RUBIES_BASE_URL=http://localhost:9
 
 cd "$(dirname "$0")/.."
-./mvnw -q -o test -Dtest=AmlIntegrationTest,AdminPushIntegrationTest,AdminBroadcastJobIntegrationTest,AdminBudgetCancelIntegrationTest,DynamicEnvelopeIntegrationTest,TransactionPinIntegrationTest,MoniewiseBackendApplicationTests,WithdrawableEnvelopesIntegrationTest,RevenueStatementConnectionIntegrationTest,WelcomeGiftIntegrationTest "$@"
+./mvnw -q -o test -Dtest=AmlIntegrationTest,AdminPushIntegrationTest,AdminBroadcastJobIntegrationTest,AdminBudgetCancelIntegrationTest,DynamicEnvelopeIntegrationTest,TransactionPinIntegrationTest,MoniewiseBackendApplicationTests,WithdrawableEnvelopesIntegrationTest,RevenueStatementConnectionIntegrationTest,WelcomeGiftIntegrationTest,OpenInViewSweepIntegrationTest,BankCallConnectionIntegrationTest,TransferFlowIntegrationTest "$@"

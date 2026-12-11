@@ -176,12 +176,22 @@ public class FeeReserveService {
 
     // ── Cover fees at transfer time (reserve → wallet) ──────────────
 
+    /** Moves up to {@code feeAmount} from the reserve into the wallet. Returns the amount moved. */
     @Transactional
-    public void coverFeesFromReserve(Long userId, BigDecimal feeAmount) {
-        if (feeAmount == null || feeAmount.compareTo(BigDecimal.ZERO) <= 0) return;
+    public BigDecimal coverFeesFromReserve(Long userId, BigDecimal feeAmount) {
+        return coverFeesFromReserve(userId, feeAmount, null);
+    }
+
+    /**
+     * Same as {@link #coverFeesFromReserve(Long, BigDecimal)}, recorded against the transfer
+     * {@code transferRef} so a late bank failure can give exactly this cover back to the reserve.
+     */
+    @Transactional
+    public BigDecimal coverFeesFromReserve(Long userId, BigDecimal feeAmount, String transferRef) {
+        if (feeAmount == null || feeAmount.compareTo(BigDecimal.ZERO) <= 0) return BigDecimal.ZERO;
 
         FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
-        if (reserve == null || reserve.getBalance().compareTo(BigDecimal.ZERO) <= 0) return;
+        if (reserve == null || reserve.getBalance().compareTo(BigDecimal.ZERO) <= 0) return BigDecimal.ZERO;
 
         BigDecimal covered = feeAmount.min(reserve.getBalance());
         reserve.setBalance(reserve.getBalance().subtract(covered));
@@ -193,12 +203,59 @@ public class FeeReserveService {
         walletRepository.save(wallet);
 
         recordTransaction(reserve, FeeReserveTransactionType.DEBIT, covered,
-                "fee-cover:" + System.currentTimeMillis(),
+                transferRef != null ? COVER_PREFIX + transferRef : "fee-cover:" + System.currentTimeMillis(),
                 String.format("Transfer fee covered from reserve (requested=%s, covered=%s)", feeAmount, covered));
 
         logger.info("[FeeReserve] User {} — covered ₦{} of ₦{} fees from reserve → wallet. Reserve remaining={}",
                 userId, covered, feeAmount, reserve.getBalance());
+        return covered;
     }
+
+    /**
+     * Undoes {@link #coverFeesFromReserve} when the transfer it paid for was refused:
+     * moves {@code covered} back from the wallet into the reserve.
+     */
+    @Transactional
+    public void returnCoveredFees(Long userId, BigDecimal covered) {
+        returnCoveredFees(userId, covered, null);
+    }
+
+    /** As above; with a transfer reference it is done at most once per transfer. */
+    @Transactional
+    public void returnCoveredFees(Long userId, BigDecimal covered, String transferRef) {
+        if (covered == null || covered.compareTo(BigDecimal.ZERO) <= 0) return;
+        if (transferRef != null && feeReserveTransactionRepository.existsByReference(RETURN_PREFIX + transferRef)) return;
+        FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
+        if (reserve == null) return;
+        Wallet wallet = walletRepository.findByUserIdForUpdate(userId)
+                .orElseThrow(() -> new IllegalStateException("Wallet not found"));
+        // Never push the wallet below zero if the user has already spent the refunded fee.
+        covered = covered.min(wallet.getBalance().max(BigDecimal.ZERO));
+        if (covered.compareTo(BigDecimal.ZERO) <= 0) return;
+        wallet.setBalance(wallet.getBalance().subtract(covered));
+        walletRepository.save(wallet);
+        reserve.setBalance(reserve.getBalance().add(covered));
+        feeReserveRepository.save(reserve);
+        recordTransaction(reserve, FeeReserveTransactionType.TOP_UP, covered,
+                transferRef != null ? RETURN_PREFIX + transferRef : "fee-cover-return:" + System.currentTimeMillis(),
+                "Transfer refused; fee cover returned to reserve");
+        logger.info("[FeeReserve] User {} — returned ₦{} fee cover to reserve after a refused transfer", userId, covered);
+    }
+
+    /**
+     * A transfer the bank failed AFTER accepting it: its whole fee was refunded to the wallet.
+     * The part the reserve paid for goes back to the reserve, as when the bank refuses at once.
+     * Transfers made before covers were linked to their reference are left as they are.
+     */
+    @Transactional
+    public void returnCoveredFeesForFailedTransfer(Long userId, String transferRef, BigDecimal refundedFee) {
+        if (transferRef == null || refundedFee == null || refundedFee.compareTo(BigDecimal.ZERO) <= 0) return;
+        feeReserveTransactionRepository.findFirstByReference(COVER_PREFIX + transferRef).ifPresent(cover ->
+                returnCoveredFees(userId, cover.getAmount().min(refundedFee), transferRef));
+    }
+
+    static final String COVER_PREFIX = "fee-cover:";
+    static final String RETURN_PREFIX = "fee-cover-return:";
 
     // ── Debit reserve at transfer time ─────────────────────────────
 

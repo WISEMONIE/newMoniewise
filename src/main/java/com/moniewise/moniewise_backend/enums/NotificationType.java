@@ -79,5 +79,6 @@ public enum NotificationType {
 
     // ── Admin / ops alerts ──────────────────────────────────────────────────
     ADMIN_PAYEELORD_LOW_BALANCE,
-    ADMIN_RECONCILIATION_ALERT
+    ADMIN_RECONCILIATION_ALERT,
+    ADMIN_STUCK_TRANSFER
 }
