@@ -268,4 +268,4 @@ Ashi-Bodija, Ibadan, Oyo State, Nigeria
 Email:  wisemoniehelpdesk@gmail.com
 Website:  www.wisemonie.app
 BY USING WISEMONIE, YOU ACKNOWLEDGE THAT YOU HAVE READ, UNDERSTOOD, AND AGREE TO BE BOUND BY THESE TERMS OF USE, INCLUDING THE MANDATORY ARBITRATION PROVISION AND CLASS ACTION WAIVER.
-— End of Terms of Use —
+End of Terms of Use
