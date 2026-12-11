@@ -1069,7 +1069,16 @@ public class NotificationService {
      * renders in every email client (webmail, mobile, desktop) without CID issues.
      */
     private String logoUrl() {
-        return appBaseUrl + "/images/main_logo.png";
+        return appBaseUrl + "/images/email_logo.png";
+    }
+
+    /** A template context with what the shared email header and footer need. */
+    private Context emailContext() {
+        Context context = new Context();
+        context.setVariable("logoUrl", logoUrl());
+        context.setVariable("androidPlayStoreUrl", ANDROID_PLAY_STORE_URL);
+        context.setVariable("iosAppStoreUrl", deepLinkService != null ? deepLinkService.iosAppStoreUrl() : null);
+        return context;
     }
 
     private String normalizeFundingBankName(String bankName) {
@@ -1129,7 +1138,7 @@ public class NotificationService {
     public void sendWelcomeEmail(String email, String firstName, String accountNumber, String bankName, BigDecimal balance) {
         if ("stub".equals(activeProfile) || mailSender == null) return;
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("accountNumber", accountNumber);
@@ -1167,7 +1176,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("subject", subject != null && !subject.isBlank() ? subject : "Wisemonie update");
@@ -1221,7 +1230,7 @@ public class NotificationService {
         if ("stub".equals(activeProfile) || mailSender == null) return;
         try {
             OnboardingReminderCopy copy = onboardingReminderCopy(reminderNumber, showUrgencyNotice);
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("daysRemaining", daysRemaining);
@@ -1279,7 +1288,7 @@ public class NotificationService {
         }
 
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("tag", budgetNudgeTag(safeType));
@@ -1364,7 +1373,7 @@ public class NotificationService {
         }
 
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("subject", subject != null && !subject.isBlank() ? subject : "Wisemonie");
@@ -1410,7 +1419,7 @@ public class NotificationService {
 
         LifecycleRecoveryType safeType = type != null ? type : LifecycleRecoveryType.NO_WALLET;
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("subject", lifecycleRecoverySubject(safeType));
@@ -1815,7 +1824,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("goalName", goalName);
@@ -1864,7 +1873,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("firstName", firstName != null && !firstName.isBlank() ? firstName : "there");
             context.setVariable("goalName", goalName);
@@ -1907,7 +1916,7 @@ public class NotificationService {
     public void sendOtpEmail(String email, String otpCode) {
         if ("stub".equals(activeProfile) || mailSender == null) return;
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("otpCode", otpCode);
 
@@ -1935,7 +1944,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("userName", userName);
             context.setVariable("otpCode", otpCode);
@@ -1969,7 +1978,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("userName", userName);
             context.setVariable("email", to);
@@ -2006,7 +2015,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("userName", userName);
             context.setVariable("email", to);
@@ -2056,7 +2065,7 @@ public class NotificationService {
                 ? scenario
                 : AccountClosureEmailScenario.GENERAL;
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("userName", userName != null && !userName.isBlank() ? userName : "there");
             context.setVariable("reason", reason != null ? reason.trim() : "");
@@ -2191,7 +2200,7 @@ public class NotificationService {
             return;
         }
         try {
-            Context context = new Context();
+            Context context = emailContext();
             context.setVariable("logoUrl", logoUrl());
             context.setVariable("userName", userName);
             context.setVariable("otpCode", otpCode);

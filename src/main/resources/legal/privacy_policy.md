@@ -2,7 +2,7 @@
 
 ### Privacy Policy
 
-Wisemonie Mobile Application  ·  Effective Date: June 2026
+Wisemonie Mobile Application  ·  Effective Date: December 2026
 This Privacy Policy explains how Wisemonie Digital Technologies Limited ("Wisemonie", "we", "our", or "us") collects, uses, stores, shares, and protects your personal information when you use the Wisemonie mobile application, website, or any associated services.
 By downloading, registering, funding a wallet, creating an envelope, scheduling a release, or using any Wisemonie service, you consent to the practices described in this Privacy Policy.
 
@@ -19,12 +19,12 @@ We operate Wisemonie, a personal financial-discipline platform offering envelope
 ### Our Service Providers
 
 We deliver our services through licensed financial institutions and authorised third-party processors:
-- Rubies Microfinance Bank Limited — Licensed Microfinance Bank providing Banking-as-a-Service (BaaS) infrastructure: virtual account creation, wallet balance custody, fund transfers, BVN verification, NIN validation, and settlement. Wisemonie operates under a Strategic Partnership Agreement with Rubies. RC Number: 166231.
-- Bill Payment Aggregator — Licensed third-party provider for airtime, data, utility, and TV-subscription payments PayeeLord VTU.
-- Cloud Hosting Provider — Backend application infrastructure and database hosting  Render.
-- Authentication Service — Secure login and session management and custom JWT.
-- Push Notification Provider — Firebase Cloud Messaging (FCM) for mobile alerts.
-- Email Service Provider — Transactional and notification email delivery Brevo.
+- Rubies Microfinance Bank Limited: Licensed Microfinance Bank providing Banking-as-a-Service (BaaS) infrastructure: virtual account creation, wallet balance custody, fund transfers, BVN verification, NIN validation, and settlement. Wisemonie operates under a Strategic Partnership Agreement with Rubies. RC Number: 166231.
+- Bill Payment Aggregator: Licensed third-party provider for airtime, data, utility, and TV-subscription payments PayeeLord VTU.
+- Cloud Hosting Provider: Backend application infrastructure and database hosting  Render.
+- Authentication Service: Secure login and session management and custom JWT.
+- Push Notification Provider: Firebase Cloud Messaging (FCM) for mobile alerts.
+- Email Service Provider: Transactional and notification email delivery Brevo.
 
 ### Regulatory Compliance
 
@@ -51,7 +51,7 @@ We collect only information strictly required to operate the Wisemonie platform 
 
 - Full name, phone number, and email address
 - Username and profile image
-- Transaction PIN (stored as a cryptographic hash only — never in plaintext)
+- Transaction PIN (stored as a cryptographic hash only, never in plaintext)
 
 ### Financial Data:
 
@@ -146,10 +146,10 @@ When we contact you by phone, we will never ask for your transaction PIN, passco
 ## 4. Legal Basis for Processing
 
 We process your data under the following lawful bases as permitted by the NDPA and NDPR:
-- Consent — Provided when you register, grant specific permissions, or activate features such as hard-locked envelopes and shared access
-- Contractual Necessity — Required to provide the wallet, envelope, and payment services you have requested
-- Legal Obligations — NDPA, NDPR, CBN regulations, AML and KYC laws, and tax requirements
-- Legitimate Interests — Fraud prevention, platform security, and service improvement
+- Consent: Provided when you register, grant specific permissions, or activate features such as hard-locked envelopes and shared access
+- Contractual Necessity: Required to provide the wallet, envelope, and payment services you have requested
+- Legal Obligations: NDPA, NDPR, CBN regulations, AML and KYC laws, and tax requirements
+- Legitimate Interests: Fraud prevention, platform security, and service improvement
 
 ## 5. Sharing Your Information
 
@@ -281,4 +281,4 @@ By using Wisemonie, you confirm that:
 - You understand your rights, the data retention periods, and the lawful basis for processing
 - You acknowledge that some of your data may be transferred outside Nigeria with appropriate safeguards
 - You understand that certain data must be retained for regulatory compliance even after account closure
-— End of Privacy Policy —
+End of Privacy Policy
