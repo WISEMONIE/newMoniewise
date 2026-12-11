@@ -801,6 +801,9 @@ public class BudgetLifeCycleManager {
 
             while (hasNextBatch && currentLoop < maxLoops) {
                 currentLoop++;
+                // Auto-transfers call the bank, so they run after this batch commits,
+                // never while the batch holds a database connection.
+                List<ScheduledTask> autoTransfersToRun = new ArrayList<>();
 
                 hasNextBatch = transactionTemplate.execute(status -> {
                     List<ScheduledTask> tasks = scheduledTaskRepository.claimDueTasks(now, batchSize);
@@ -820,7 +823,8 @@ public class BudgetLifeCycleManager {
                                     envelopesToUpdate,
                                     logsToSave,
                                     tasksToComplete,
-                                    outboxEventsToSave
+                                    outboxEventsToSave,
+                                    autoTransfersToRun
                             );
                         } catch (Exception e) {
                             logger.error("Skipping failed task {}: {}", task.getId(), e.getMessage(), e);
@@ -858,6 +862,10 @@ public class BudgetLifeCycleManager {
 
                     return tasks.size() == batchSize;
                 });
+
+                for (ScheduledTask autoTask : autoTransfersToRun) {
+                    runAutoTransfer(autoTask, now);
+                }
             }
 
             long durationMs = (System.nanoTime() - startTime) / 1_000_000;
@@ -873,6 +881,48 @@ public class BudgetLifeCycleManager {
             scheduledTasksRunning.set(false);
         }
     }
+    /**
+     * One auto-transfer, outside the batch transaction. It saves its own
+     * pending state, calls the bank with no connection held, and records the
+     * result. On failure it is retried twice, 30 minutes apart, as before.
+     */
+    private void runAutoTransfer(ScheduledTask task, LocalDateTime now) {
+        Long envelopeId = task.getEnvelopeId();
+        try {
+            envelopeAutoTransferService.executeAutoTransfer(envelopeId);
+        } catch (Exception e) {
+            logger.error("Auto-transfer failed for envelope {}: {}", envelopeId, e.getMessage());
+            try {
+                transactionTemplate.executeWithoutResult(status -> {
+                    if (task.getRetryCount() < 2) {
+                        ScheduledTask retry = new ScheduledTask();
+                        retry.setEnvelopeId(envelopeId);
+                        retry.setTaskType("AUTO_TRANSFER");
+                        retry.setTriggerTime(now.plusMinutes(30));
+                        retry.setStatus("PENDING");
+                        retry.setRetryCount(task.getRetryCount() + 1);
+                        retry.setCreatedAt(now);
+                        scheduledTaskRepository.save(retry);
+                        logger.info("Scheduled auto-transfer retry #{} for envelope {} at {}",
+                                task.getRetryCount() + 1, envelopeId, now.plusMinutes(30));
+                    } else {
+                        envelopeRepository.findById(envelopeId)
+                                .ifPresent(envelopeAutoTransferService::notifyAutoTransferExhausted);
+                        logger.error("Auto-transfer exhausted all retries for envelope {}", envelopeId);
+                    }
+                });
+            } catch (Exception retryError) {
+                logger.error("Could not schedule auto-transfer retry for envelope {}", envelopeId, retryError);
+            }
+        }
+        try {
+            transactionTemplate.executeWithoutResult(status ->
+                    scheduledTaskRepository.markTasksCompleted(List.of(task.getId()), LocalDateTime.now()));
+        } catch (Exception e) {
+            logger.error("Could not mark auto-transfer task {} completed", task.getId(), e);
+        }
+    }
+
     // FIX: New method to process tasks, including LIMIT_RESET
     private void processTask(
             ScheduledTask task,
@@ -880,7 +930,8 @@ public class BudgetLifeCycleManager {
             List<Envelope> envelopesToUpdate,
             List<TransactionLog> logsToSave,
             List<Long> taskIdsToComplete,
-            List<OutboxEvent> outboxEventsToSave
+            List<OutboxEvent> outboxEventsToSave,
+            List<ScheduledTask> autoTransfersToRun
     ) {
         Envelope envelope = envelopeRepository.findById(task.getEnvelopeId()).orElse(null);
 
@@ -961,27 +1012,11 @@ public class BudgetLifeCycleManager {
                 }
                 break;
             case "AUTO_TRANSFER":
-                try {
-                    envelopeAutoTransferService.executeAutoTransfer(envelope.getId());
-                } catch (Exception e) {
-                    logger.error("Auto-transfer failed for envelope {}: {}", envelope.getId(), e.getMessage());
-                    if (task.getRetryCount() < 2) {
-                        ScheduledTask retry = new ScheduledTask();
-                        retry.setEnvelopeId(envelope.getId());
-                        retry.setTaskType("AUTO_TRANSFER");
-                        retry.setTriggerTime(now.plusMinutes(30));
-                        retry.setStatus("PENDING");
-                        retry.setRetryCount(task.getRetryCount() + 1);
-                        retry.setCreatedAt(now);
-                        scheduledTaskRepository.save(retry);
-                        logger.info("Scheduled auto-transfer retry #{} for envelope {} at {}",
-                                task.getRetryCount() + 1, envelope.getId(), now.plusMinutes(30));
-                    } else {
-                        envelopeAutoTransferService.notifyAutoTransferExhausted(envelope);
-                        logger.error("Auto-transfer exhausted all retries for envelope {}", envelope.getId());
-                    }
-                }
-                taskIdsToComplete.add(task.getId());
+                // Runs after this batch commits (runAutoTransfer). RUNNING is never
+                // claimed again, so a crash cannot make the transfer happen twice.
+                task.setStatus("RUNNING");
+                scheduledTaskRepository.save(task);
+                autoTransfersToRun.add(task);
                 break;
             default:
                 logger.warn("Unknown task type {} for envelope {}", task.getTaskType(), envelope.getId());

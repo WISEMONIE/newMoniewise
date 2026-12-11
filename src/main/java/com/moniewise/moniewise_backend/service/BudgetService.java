@@ -1123,6 +1123,7 @@ public class BudgetService {
     }
 
     // New: Get a single Budget by ID
+    @Transactional(readOnly = true)
     public BudgetResponse getBudgetById(Long budgetId, String email) {
         User user = userService.findByEmail(email);
         Budget budget = budgetRepository.findById(budgetId)
@@ -1266,6 +1267,7 @@ public class BudgetService {
 
 
     // New: Fetch all Budgets for a user
+    @Transactional(readOnly = true)
     public List<BudgetResponse> getBudgets(String email) {
         User user = userService.findByEmail(email);
         return budgetRepository.findByUserId(user.getId())
@@ -1312,6 +1314,7 @@ public class BudgetService {
 //                .collect(Collectors.toList());
 //    }
 
+    @Transactional(readOnly = true)
     public List<EnvelopeResponse> getEnvelopesByBudget(Long budgetId, String email) {
         User user = userService.findByEmail(email);
 

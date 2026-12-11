@@ -79,7 +79,8 @@ public class PayeelordVasTransaction {
     private String mobileNumber;
 
     /** FK to the catalog row purchased — null for airtime (which has no catalog). */
-    @ManyToOne(fetch = FetchType.LAZY)
+    // Always shown with the purchase; a small lookup row, so load it with it.
+    @ManyToOne(fetch = FetchType.EAGER)
     @JoinColumn(name = "data_plan_id")
     private PayeelordDataPlan dataPlan;
 

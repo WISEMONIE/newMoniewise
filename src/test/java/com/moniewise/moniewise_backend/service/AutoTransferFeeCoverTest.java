@@ -26,6 +26,7 @@ import java.util.Optional;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.*;
 
 /**
@@ -55,6 +56,15 @@ class AutoTransferFeeCoverTest {
                 mock(com.moniewise.moniewise_backend.service.ProcessingTransferRecoveryScheduler.class),
                 mock(MonnieCacheInvalidationService.class));
         ReflectionTestUtils.setField(service, "feeReserveService", feeReserve);
+        // The service runs its steps in short transactions; a no-op manager is enough here.
+        org.springframework.transaction.PlatformTransactionManager tm =
+                mock(org.springframework.transaction.PlatformTransactionManager.class);
+        when(tm.getTransaction(any())).thenReturn(new org.springframework.transaction.support.SimpleTransactionStatus());
+        service.setTransactionManager(tm);
+        when(logs.findByReferenceForUpdate(anyString()))
+                .thenReturn(Optional.of(com.moniewise.moniewise_backend.entity.TransactionLog.builder()
+                        .status(com.moniewise.moniewise_backend.enums.TransactionStatus.PENDING)
+                        .description("Auto-transfer").build()));
 
         User user = new User();
         user.setId(USER_ID);
@@ -111,7 +121,7 @@ class AutoTransferFeeCoverTest {
         service.executeAutoTransfer(ENVELOPE_ID);
 
         InOrder order = inOrder(feeReserve, walletService, rubies);
-        order.verify(feeReserve).coverFeesFromReserve(USER_ID, new BigDecimal("13.00"));
+        order.verify(feeReserve).coverFeesFromReserve(eq(USER_ID), eq(new BigDecimal("13.00")), startsWith("AUTO-EXT-"));
         order.verify(walletService).deductTransferFee(eq(USER_ID), eq(new BigDecimal("13.00")), any(), any());
         order.verify(rubies).initiateTransferWithContext(anyString(), any(), anyString(), anyString(), anyString(),
                 anyString(), eq(new BigDecimal("609.52")), anyString(), anyString());
@@ -123,7 +133,7 @@ class AutoTransferFeeCoverTest {
 
         service.executeAutoTransfer(ENVELOPE_ID);
 
-        verify(feeReserve, never()).coverFeesFromReserve(any(), any());
+        verify(feeReserve, never()).coverFeesFromReserve(any(), any(), any());
         verify(walletService, never()).deductTransferFee(any(), any(), any(), any());
         verifyNoInteractions(rubies);
         verify(outbox).save(any()); // the "skipped" notice
@@ -138,5 +148,22 @@ class AutoTransferFeeCoverTest {
         verify(walletService).deductTransferFee(eq(USER_ID), eq(new BigDecimal("13.00")), any(), any());
         verify(rubies).initiateTransferWithContext(anyString(), any(), anyString(), anyString(), anyString(),
                 anyString(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void aRefusedTransferGivesBackTheHoldTheFeeAndTheFeeCover() {
+        walletWith("11.00", "32.85");
+        when(feeReserve.coverFeesFromReserve(eq(USER_ID), eq(new BigDecimal("13.00")), anyString())).thenReturn(new BigDecimal("13.00"));
+        when(rubies.initiateTransferWithContext(anyString(), any(), anyString(), anyString(), anyString(), anyString(),
+                any(), anyString(), anyString())).thenThrow(new RuntimeException("Rubies transfer failed [51]"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                () -> service.executeAutoTransfer(ENVELOPE_ID)); // rethrown so the scheduler retries
+
+        verify(walletService).refundTransferFee(USER_ID, new BigDecimal("13.00"));
+        verify(feeReserve).returnCoveredFees(eq(USER_ID), eq(new BigDecimal("13.00")), startsWith("AUTO-EXT-"));
+        Envelope offering = envelopes.findByIdForUpdate(ENVELOPE_ID).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertEquals(0, BigDecimal.ZERO.compareTo(offering.getHeldAmount()));
+        org.junit.jupiter.api.Assertions.assertEquals(0, new BigDecimal("609.52").compareTo(offering.getRemainingAmount()));
     }
 }

@@ -85,8 +85,11 @@ public class KycService {
      * client sends the BVN first. First name, last name, and date of birth
      * are used only when SecureWave is unavailable and Rubies has to check
      * the BVN against that name.
+     *
+     * <p>No transaction around the provider call: checks read first, the provider
+     * is called with no database connection held, then the result is saved in one
+     * short transaction (see {@link #saveVerifiedBvn}).
      */
-    @Transactional
     public BvnVerificationResultDto verifyBvnWithProvider(Long userId,
                                                          String bvn,
                                                          String suppliedFirstName,
@@ -125,8 +128,26 @@ public class KycService {
                 firstNonBlank(suppliedLastName, identityLastName(user, stored)),
                 firstNonBlank(suppliedDob, identityDob(user, stored)));
 
+        bvnSaveTx().executeWithoutResult(status -> saveVerifiedBvn(userId, bvn, result));
+
+        log.info("[KYC] BVN verification persisted for userId={}", userId);
+
+        // Stamp internal status onto the result DTO before returning
+        result.setKycStatus(KycProfile.KycStatus.VERIFIED);
+        result.setBvnVerified(true);
+        return result;
+    }
+
+    /** Saves a verified BVN. Runs in its own short transaction on fresh copies of the rows. */
+    private void saveVerifiedBvn(Long userId, String bvn, BvnVerificationResultDto result) {
+        // Checked again here: another account may have claimed this BVN while the provider answered.
+        rejectIfBvnOwnedBySomeoneElse(bvn, userId);
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new IllegalArgumentException("User not found: " + userId));
+
         // ── Upsert: update existing row if one exists, never insert a second one ──
-        KycProfile profile = existing.orElse(new KycProfile());
+        KycProfile profile = kycProfileRepository.findFirstByUserIdOrderByCreatedAtAsc(userId)
+                .orElse(new KycProfile());
 
         profile.setUser(user);
         profile.setBvn(bvn);
@@ -164,13 +185,20 @@ public class KycService {
         // Mirror the BVN onto the users table so createVirtualAccount() can use it
         user.setBvn(bvn);
         userRepository.save(user);
+    }
 
-        log.info("[KYC] BVN verification persisted for userId={}", userId);
+    private org.springframework.transaction.support.TransactionTemplate bvnSaveTx;
 
-        // Stamp internal status onto the result DTO before returning
-        result.setKycStatus(KycProfile.KycStatus.VERIFIED);
-        result.setBvnVerified(true);
-        return result;
+    @org.springframework.beans.factory.annotation.Autowired
+    void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.bvnSaveTx = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate bvnSaveTx() {
+        if (bvnSaveTx == null) {
+            throw new IllegalStateException("Transaction manager not set");
+        }
+        return bvnSaveTx;
     }
 
     // ── Other helpers ─────────────────────────────────────────────────────────

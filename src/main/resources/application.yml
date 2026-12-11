@@ -27,11 +27,22 @@ moniewise:
       batch-size: ${MONIEWISE_VAS_RECOVERY_BATCH_SIZE:25}
 
 spring:
+  jpa:
+    # A request holds a database connection only while it talks to the database,
+    # never for the whole request (bank calls, emails). Reads that need related
+    # records run in their own short transaction. Guarded by OpenInViewSweepIntegrationTest.
+    open-in-view: false
+  redis:
+    # Without these, each Redis call can wait 60s (library default) when Redis is
+    # slow, and sign-up hangs past the app's 30s limit. Rate limiting fails open.
+    timeout: ${REDIS_TIMEOUT_MS:3000}
+    connect-timeout: ${REDIS_CONNECT_TIMEOUT_MS:3000}
   datasource:
     hikari:
       maximum-pool-size: ${HIKARI_MAX_POOL_SIZE:20}
       minimum-idle: ${HIKARI_MIN_IDLE:5}
-      connection-timeout: ${HIKARI_CONNECTION_TIMEOUT:20000}
+      # Fail in 10s rather than leave the app waiting past its own 30s limit.
+      connection-timeout: ${HIKARI_CONNECTION_TIMEOUT:10000}
       idle-timeout: ${HIKARI_IDLE_TIMEOUT_MS:${HIKARI_IDLE_TIMEOUT:240000}}
       max-lifetime: ${HIKARI_MAX_LIFETIME_MS:${HIKARI_MAX_LIFETIME:300000}}
       leak-detection-threshold: ${HIKARI_LEAK_DETECTION:30000}

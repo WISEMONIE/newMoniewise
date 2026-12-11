@@ -41,6 +41,12 @@ public class ExternalTransferSettlementService {
     private final MonnieCacheInvalidationService monnieCacheInvalidationService;
     private final NotificationService notificationService;
     private final ActivationJourneyNudgeService activationJourneyNudgeService;
+    private FeeReserveService feeReserveService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setFeeReserveService(@Lazy FeeReserveService feeReserveService) {
+        this.feeReserveService = feeReserveService;
+    }
 
     public ExternalTransferSettlementService(
             TransactionLogRepository transactionLogRepository,
@@ -178,9 +184,16 @@ public class ExternalTransferSettlementService {
             txn.setDescription(appendDescription(txn.getDescription(),
                     "Transfer failed; amount and fees reversed."));
 
-            // Refund the fees (NIP + markup) that were pre-deducted from the wallet at initiation.
-            BigDecimal totalFeeToRefund = nipFee.add(markupFee);
+            // Refund exactly what was taken from the wallet at initiation (NIP + markup + stamp duty,
+            // or markup only on older providers). The WFT- log records that amount; recalculating it
+            // here used to miss stamp duty and could refund a NIP charge that was never taken.
+            BigDecimal totalFeeToRefund = feeTakenAtInitiation(txn, nipFee, markupFee);
             walletService.refundTransferFee(txn.getUserId(), totalFeeToRefund);
+            // The part of that fee the reserve paid goes back to the reserve, not the wallet.
+            if (feeReserveService != null) {
+                feeReserveService.returnCoveredFeesForFailedTransfer(
+                        txn.getUserId(), txn.getReference(), totalFeeToRefund);
+            }
             if (isAutoTransfer(txn)) {
                 notifyAutoTransferFailed(txn, transferAmount, totalFeeToRefund, refundTarget);
             } else {
@@ -470,5 +483,25 @@ public class ExternalTransferSettlementService {
             logger.info("[FeeRetry] All fee collections already complete — nothing to retry.");
         }
         return retried;
+    }
+
+    /** Wallet fees started recording a WFT- log on this date; older transfers fall back to a recalculation. */
+    static final LocalDateTime FEE_LOG_SINCE = LocalDateTime.of(2026, 8, 16, 0, 0);
+
+    /**
+     * The fee actually taken from the wallet when the transfer started. The WFT- log holds it
+     * (it is written whenever a fee is taken). No log on a recent transfer means no fee was taken.
+     */
+    BigDecimal feeTakenAtInitiation(TransactionLog txn, BigDecimal nipFee, BigDecimal markupFee) {
+        Optional<TransactionLog> feeLog = transactionLogRepository.findByReference("WFT-" + txn.getReference());
+        if (feeLog.isPresent()) {
+            BigDecimal taken = feeLog.get().getAmount();
+            return taken == null ? BigDecimal.ZERO : taken.abs();
+        }
+        if (txn.getCreatedAt() != null && txn.getCreatedAt().isBefore(FEE_LOG_SINCE)) {
+            BigDecimal stamp = txn.getStampDuty() != null ? txn.getStampDuty() : BigDecimal.ZERO;
+            return nipFee.add(markupFee).add(stamp);
+        }
+        return BigDecimal.ZERO;
     }
 }
