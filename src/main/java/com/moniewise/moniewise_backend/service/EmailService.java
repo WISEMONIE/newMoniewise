@@ -39,7 +39,7 @@ public class EmailService {
             Context context = new Context();
             context.setVariable("userName", userName);
             context.setVariable("resetLink", resetLink);
-            context.setVariable("logoUrl", "https://wisemonie-backend.onrender.com/images/main_logo.png");
+            context.setVariable("logoUrl", "https://wisemonie-backend.onrender.com/images/email_logo.png");
 
             String htmlContent = templateEngine.process("reset-password", context);
 
