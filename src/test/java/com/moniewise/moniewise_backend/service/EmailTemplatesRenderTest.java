@@ -114,4 +114,14 @@ class EmailTemplatesRenderTest {
         assertTrue(html.contains("play.google.com"));
         assertFalse(html.contains("App Store"));
     }
+
+    @Test
+    void emailImagesAlwaysLoadFromAPublicHttpsServer() {
+        assertEquals("https://newmoniewise-6vpj.onrender.com/images/email_logo.png",
+                NotificationService.emailLogoUrl("http://localhost:9000"));
+        assertEquals("https://newmoniewise-6vpj.onrender.com/images/email_logo.png",
+                NotificationService.emailLogoUrl(null));
+        assertEquals("https://api.wisemonie.com/images/email_logo.png",
+                NotificationService.emailLogoUrl("https://api.wisemonie.com/"));
+    }
 }

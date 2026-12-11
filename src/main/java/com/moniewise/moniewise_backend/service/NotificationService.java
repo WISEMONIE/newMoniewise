@@ -1069,7 +1069,16 @@ public class NotificationService {
      * renders in every email client (webmail, mobile, desktop) without CID issues.
      */
     private String logoUrl() {
-        return appBaseUrl + "/images/email_logo.png";
+        return emailLogoUrl(appBaseUrl);
+    }
+
+    /** The live server that serves email images, used when no public https base URL is set. */
+    static final String LIVE_SERVER_URL = "https://newmoniewise-6vpj.onrender.com";
+
+    /** Email images must load from a public https address, never localhost. */
+    public static String emailLogoUrl(String baseUrl) {
+        String base = baseUrl != null && baseUrl.startsWith("https://") ? baseUrl : LIVE_SERVER_URL;
+        return base.replaceAll("/+$", "") + "/images/email_logo.png";
     }
 
     /** A template context with what the shared email header and footer need. */

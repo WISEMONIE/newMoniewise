@@ -4,6 +4,7 @@ package com.moniewise.moniewise_backend.service;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.scheduling.annotation.Async;
@@ -25,6 +26,9 @@ public class EmailService {
     @Autowired
     private TemplateEngine templateEngine;
 
+    @Value("${app.base-url:}")
+    private String appBaseUrl;
+
     @Async // 🚀 FIX: Runs in background to prevent Connection Leak
     public void sendPasswordResetEmail(String to, String userName, String resetLink) {
         try {
@@ -39,7 +43,7 @@ public class EmailService {
             Context context = new Context();
             context.setVariable("userName", userName);
             context.setVariable("resetLink", resetLink);
-            context.setVariable("logoUrl", "https://wisemonie-backend.onrender.com/images/email_logo.png");
+            context.setVariable("logoUrl", NotificationService.emailLogoUrl(appBaseUrl));
 
             String htmlContent = templateEngine.process("reset-password", context);
 
