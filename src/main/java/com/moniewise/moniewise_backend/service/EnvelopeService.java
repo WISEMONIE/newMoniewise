@@ -345,9 +345,69 @@ public class EnvelopeService {
     // =========================================================================
     // 2. P2P TRANSFER - FIXED & CLEANED Ã¢Å“â€¦
     // =========================================================================
-    @Transactional(rollbackFor = Exception.class)
+    /**
+     * Envelope to another Wisemonie user. Bank-backed transfers run in three steps so
+     * no database connection is held while the bank answers:
+     *   1. short transaction: checks, hold the amount on the envelope, PENDING log;
+     *   2. bank call, outside any transaction;
+     *   3. short transaction: settle (COMPLETED) or release the hold (FAILED).
+     * Internal-only transfers need no bank and finish in step 1.
+     */
     public void transferToMonieWiseUser(P2PTransferRequest request, String senderEmail) {
+        PendingEnvelopeP2P pending = envelopeTx().execute(status -> startEnvelopeP2P(request, senderEmail));
+        if (pending == null) {
+            return; // internal transfer, already complete
+        }
 
+        logger.info("[P2P-RUBIES] Initiating internal transfer ref={} from={} to={} amount={}",
+                pending.reference(), pending.senderWalletRef(), pending.recipientWalletRef(), pending.amount());
+
+        String providerReference;
+        try {
+            // Must resolve the Rubies gateway explicitly — resolveDefault() would pick
+            // whichever PSP is currently active in system_config, which may not be Rubies.
+            PaymentGateway gateway = paymentGatewayResolver.resolveByProviderName(RubiesGateway.PROVIDER_NAME);
+            providerReference = gateway.initiateTransferWithContext(
+                    pending.senderWalletRef(),
+                    pending.debitAccountName(),
+                    RUBIES_BANK_CODE,
+                    RUBIES_BANK_NAME,
+                    pending.recipientWalletRef(),
+                    pending.creditAccountName(),
+                    pending.amount(),
+                    pending.reference(),
+                    "Wisemonie P2P: " + pending.senderName() + " to " + pending.recipientName()
+            );
+        } catch (RuntimeException ex) {
+            envelopeTx().executeWithoutResult(status -> failEnvelopeP2P(pending, ex));
+            // Sanitise Rubies float-related errors — don't expose internal float state to users.
+            String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
+            if (rawCause.contains("insufficient float")
+                    || rawCause.contains("not enough float")
+                    || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
+                throw new RuntimeException(
+                        "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
+            }
+            throw ex;
+        }
+
+        logger.info("[P2P-RUBIES] Transfer accepted: ref={} sessionId={}", pending.reference(), providerReference);
+        envelopeTx().executeWithoutResult(status -> completeEnvelopeP2P(pending, providerReference));
+        try { beneficiaryService.addBeneficiary(pending.senderId(), pending.recipientEmail(), pending.recipientName()); } catch (Exception e) {}
+    }
+
+    /** What steps 2 and 3 need from step 1. Plain values only, no database objects. */
+    record PendingEnvelopeP2P(Long senderId, Long recipientId, String recipientEmail, Long envelopeId,
+                              Long budgetId, BigDecimal amount, String reference,
+                              String senderWalletRef, String recipientWalletRef,
+                              String debitAccountName, String creditAccountName,
+                              String senderName, String recipientName,
+                              String description, LocalDateTime createdAt) {
+        String pendingLogRef() { return "P2P-RB-DB-" + reference; }
+    }
+
+    /** Step 1. Returns null when no bank call is needed and the transfer is already complete. */
+    PendingEnvelopeP2P startEnvelopeP2P(P2PTransferRequest request, String senderEmail) {
         BigDecimal amount = request.getAmount();
         if (amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Amount must be positive");
@@ -369,7 +429,6 @@ public class EnvelopeService {
             throw new IllegalArgumentException("You cannot transfer to yourself.");
         }
 
-        // Initial Load
         Envelope sourceEnvelope = envelopeRepository.findByIdAndBudgetUserEmailForUpdate(request.getSourceEnvelopeId(), senderEmail)
                 .orElseThrow(() -> new EntityNotFoundException("Envelope not found"));
 
@@ -382,21 +441,13 @@ public class EnvelopeService {
             throw new IllegalStateException("This envelope is locked until " + sourceEnvelope.getMaturedAt().toLocalDate());
         }
 
-        // Ã°Å¸â€ºâ€˜ FIX START: RE-FETCH LOGIC
-        getRemainingLimit(sourceEnvelope, senderEmail); // Force DB Update
-        // Ã°Å¸â€ºâ€˜ FIX END
+        getRemainingLimit(sourceEnvelope, senderEmail); // refresh the period limit
 
-        // Validate Funds (Fresh Data)
         if (amount.compareTo(sourceEnvelope.getRemainingAmount()) > 0) {
             String cleanLimit = String.format("%,.2f", sourceEnvelope.getRemainingAmount());
-            throw new IllegalStateException("Transfer exceeds your spending limit. Available: Ã¢â€šÂ¦" + cleanLimit);
+            throw new IllegalStateException("Transfer exceeds your spending limit. Available: ₦" + cleanLimit);
         }
-//        if (amount.compareTo(sourceEnvelope.getTotalRemainingAmount()) > 0) {
-//            throw new IllegalStateException("Insufficient funds in vault.");
-//        }
 
-
-//        BigDecimal availableVaultBalance = totalRemaining.subtract(heldAmount);
         BigDecimal availableVaultBalance =
                 safeAmount(sourceEnvelope.getTotalRemainingAmount())
                         .subtract(safeAmount(sourceEnvelope.getHeldAmount()));
@@ -405,94 +456,8 @@ public class EnvelopeService {
             throw new IllegalStateException("Insufficient funds in vault.");
         }
 
-        boolean providerBackedP2p = shouldUseProviderBackedP2p(sender, recipient);
-        String providerReference = null;
-
-        // Names resolved up-front — needed in both the Rubies narration and the logs below
         String senderName    = getSafeName(sender);
         String recipientName = getSafeName(recipient);
-
-        // Log-reference prefix and provider name are set inside each branch
-        String logRefPrefix    = "P2P-DB-";
-        String logCrRefPrefix  = "P2P-CR-";
-        String logProviderName = null;
-
-        if (providerBackedP2p) {
-            // ── Rubies-to-Rubies internal book transfer ──────────────────────────
-            // Both users have Rubies wallets under the Moniewise BaaS umbrella.
-            // Rubies processes this as an internal transfer (no NIBSS hop) and
-            // typically settles synchronously with response code "00".
-            Wallet senderWallet    = walletService.getWalletByUserId(sender.getId());
-            Wallet recipientWallet = walletService.getWalletByUserId(recipient.getId());
-
-            // Reference with P2P-RB- prefix so the webhook handler can identify it
-            // and skip the Withdrawal lookup gracefully.
-            String p2pReference      = "P2P-RB-" + sender.getId() + "-" + System.currentTimeMillis();
-            String debitAccountName  = walletService.resolveDisplayName(sender);
-            String creditAccountName = walletService.resolveDisplayName(recipient);
-
-            logger.info("[P2P-RUBIES] Initiating internal transfer ref={} from={} to={} amount={}",
-                    p2pReference, senderWallet.getProviderWalletRef(),
-                    recipientWallet.getProviderWalletRef(), amount);
-
-            // Must resolve the Rubies gateway explicitly — resolveDefault() would pick
-            // whichever PSP is currently active in system_config, which may not be Rubies.
-            PaymentGateway gateway = paymentGatewayResolver.resolveByProviderName(RubiesGateway.PROVIDER_NAME);
-            try {
-                providerReference = gateway.initiateTransferWithContext(
-                        senderWallet.getProviderWalletRef(),
-                        debitAccountName,
-                        RUBIES_BANK_CODE,
-                        RUBIES_BANK_NAME,
-                        recipientWallet.getProviderWalletRef(),
-                        creditAccountName,
-                        amount,
-                        p2pReference,
-                        "Wisemonie P2P: " + senderName + " to " + recipientName
-                );
-            } catch (RuntimeException ex) {
-                // Sanitise Rubies float-related errors — don't expose internal float state to users.
-                String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
-                if (rawCause.contains("insufficient float")
-                        || rawCause.contains("not enough float")
-                        || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                    throw new RuntimeException(
-                            "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
-                }
-                throw ex;
-            }
-
-            // Rubies confirmed (or pending) — update sender's internal ledger.
-            // DO NOT credit the recipient here: Rubies sends a CR webhook to the
-            // recipient's account number, which processRubiesDepositWebhook() handles.
-            // Calling fundWallet() here AND letting the CR webhook credit would double-credit.
-            sourceEnvelope.setTotalRemainingAmount(sourceEnvelope.getTotalRemainingAmount().subtract(amount));
-            sourceEnvelope.setRemainingAmount(sourceEnvelope.getRemainingAmount().subtract(amount));
-            envelopeRepository.save(sourceEnvelope);
-
-            logRefPrefix    = "P2P-RB-DB-";
-            logCrRefPrefix  = "P2P-RB-CR-";
-            logProviderName = RubiesGateway.PROVIDER_NAME;
-
-            logger.info("[P2P-RUBIES] Transfer accepted: ref={} sessionId={}", p2pReference, providerReference);
-
-        } else {
-            // ── Internal DB-only path ────────────────────────────────────────────
-            // Legacy (Providus/SecureWave) users or mixed-provider pairs.
-            // No PSP call — just a ledger adjustment.
-            sourceEnvelope.setTotalRemainingAmount(sourceEnvelope.getTotalRemainingAmount().subtract(amount));
-            sourceEnvelope.setRemainingAmount(sourceEnvelope.getRemainingAmount().subtract(amount));
-            envelopeRepository.save(sourceEnvelope);
-            walletService.fundWallet(recipient.getId(), amount, null, true);
-        }
-
-        // Credit & Logs
-//        String providerReference = processProvidusP2pIfEnabled(sender, recipient, amount);
-
-//        String baseRef = UUID.randomUUID().toString();
-        String baseRef = providerReference != null && !providerReference.isBlank()
-                ? providerReference
-                : recipient.getId() + "-" + System.currentTimeMillis();
 
         String description = "Transfer to " + recipientName;
         String type = (String) sourceEnvelope.getConditions().getOrDefault("type", "");
@@ -502,91 +467,205 @@ public class EnvelopeService {
             description = request.getNote();
         }
 
+        if (shouldUseProviderBackedP2p(sender, recipient)) {
+            // Rubies-to-Rubies: hold the amount (as envelope-to-bank transfers do) so a
+            // second transfer cannot spend it while the bank answers.
+            sourceEnvelope.setRemainingAmount(sourceEnvelope.getRemainingAmount().subtract(amount));
+            sourceEnvelope.setHeldAmount(safeAmount(sourceEnvelope.getHeldAmount()).add(amount));
+            envelopeRepository.save(sourceEnvelope);
 
-        TransactionLog senderLog = TransactionLog.builder()
-                .userId(sender.getId())
-                .budgetId(sourceEnvelope.getBudget().getId())
-                .sourceEnvelopeId(sourceEnvelope.getId())
-                .counterpartyUserId(recipient.getId())
-                .amount(amount.negate())
-                .fee(BigDecimal.ZERO)
-                .transactionType(TransactionType.ENVELOPE_TO_USER)
-                .status(TransactionStatus.COMPLETED)
-                .reference(logRefPrefix + baseRef)
-                .providerName(logProviderName)
-                .providerReference(providerReference)
-                .description(description)
-                .createdAt(now)
-                .build();
-        transactionLogRepository.save(senderLog);
+            Wallet senderWallet    = walletService.getWalletByUserId(sender.getId());
+            Wallet recipientWallet = walletService.getWalletByUserId(recipient.getId());
+            PendingEnvelopeP2P pending = new PendingEnvelopeP2P(
+                    sender.getId(), recipient.getId(), recipient.getEmail(), sourceEnvelope.getId(),
+                    sourceEnvelope.getBudget().getId(), amount,
+                    // P2P-RB- prefix lets the webhook handler recognise it and skip the Withdrawal lookup.
+                    "P2P-RB-" + sender.getId() + "-" + System.currentTimeMillis(),
+                    senderWallet.getProviderWalletRef(), recipientWallet.getProviderWalletRef(),
+                    walletService.resolveDisplayName(sender), walletService.resolveDisplayName(recipient),
+                    senderName, recipientName, description, now);
 
-        TransactionLog recipientLog = TransactionLog.builder()
-                .userId(recipient.getId())
-                .counterpartyUserId(sender.getId())
+            transactionLogRepository.save(TransactionLog.builder()
+                    .userId(sender.getId())
+                    .budgetId(pending.budgetId())
+                    .sourceEnvelopeId(pending.envelopeId())
+                    .counterpartyUserId(recipient.getId())
+                    .amount(amount.negate())
+                    .fee(BigDecimal.ZERO)
+                    .transactionType(TransactionType.ENVELOPE_TO_USER)
+                    .status(TransactionStatus.PENDING)
+                    .reference(pending.pendingLogRef())
+                    .providerName(RubiesGateway.PROVIDER_NAME)
+                    .description(description)
+                    .createdAt(now)
+                    .build());
+            monnieCacheInvalidationService.evictUserIdentifierAfterCommit(senderEmail);
+            return pending;
+        }
+
+        // ── Internal DB-only path: no bank call, finish in this transaction ──
+        sourceEnvelope.setTotalRemainingAmount(sourceEnvelope.getTotalRemainingAmount().subtract(amount));
+        sourceEnvelope.setRemainingAmount(sourceEnvelope.getRemainingAmount().subtract(amount));
+        envelopeRepository.save(sourceEnvelope);
+        walletService.fundWallet(recipient.getId(), amount, null, true);
+
+        String baseRef = recipient.getId() + "-" + System.currentTimeMillis();
+        writeEnvelopeP2PLogs(sender.getId(), recipient.getId(), sourceEnvelope.getBudget().getId(),
+                sourceEnvelope.getId(), amount, "P2P-DB-" + baseRef, "P2P-CR-" + baseRef,
+                null, null, description, senderName, now, true);
+        publishEnvelopeP2PEvents(sender.getId(), recipient.getId(), sourceEnvelope, amount, senderName, recipientName, false);
+        try { beneficiaryService.addBeneficiary(sender.getId(), recipient.getEmail(), recipientName); } catch (Exception e) {}
+        return null;
+    }
+
+    /** Step 3, bank accepted: release the hold, take the money out, settle the logs. */
+    void completeEnvelopeP2P(PendingEnvelopeP2P p, String providerReference) {
+        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.pendingLogRef())
+                .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.pendingLogRef()));
+        if (debit.getStatus() != TransactionStatus.PENDING) {
+            return; // already settled
+        }
+        Envelope envelope = envelopeRepository.findByIdForUpdate(p.envelopeId())
+                .orElseThrow(() -> new EntityNotFoundException("Envelope not found"));
+        envelope.setHeldAmount(safeAmount(envelope.getHeldAmount()).subtract(p.amount()).max(BigDecimal.ZERO));
+        envelope.setTotalRemainingAmount(envelope.getTotalRemainingAmount().subtract(p.amount()));
+        envelopeRepository.save(envelope);
+
+        // Same references as before the split: the deposit webhook looks for
+        // "P2P-RB-CR-{sessionId}" to know the recipient was already told.
+        String baseRef = providerReference != null && !providerReference.isBlank()
+                ? providerReference : p.recipientId() + "-" + System.currentTimeMillis();
+        debit.setStatus(TransactionStatus.COMPLETED);
+        debit.setReference("P2P-RB-DB-" + baseRef);
+        debit.setProviderReference(providerReference);
+        transactionLogRepository.save(debit);
+
+        writeEnvelopeP2PLogs(p.senderId(), p.recipientId(), p.budgetId(), p.envelopeId(), p.amount(),
+                null, "P2P-RB-CR-" + baseRef, RubiesGateway.PROVIDER_NAME, providerReference,
+                p.description(), p.senderName(), p.createdAt(), false);
+        // Rubies P2P recipient alerts are sent by the CR webhook after the balance is credited.
+        publishEnvelopeP2PEvents(p.senderId(), p.recipientId(), envelope, p.amount(), p.senderName(), p.recipientName(), true);
+        monnieCacheInvalidationService.evictUserIdentifierAfterCommit(envelope.getBudget().getUser().getEmail());
+    }
+
+    /** Step 3, bank refused: release the hold and mark the log FAILED. */
+    void failEnvelopeP2P(PendingEnvelopeP2P p, RuntimeException cause) {
+        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.pendingLogRef()).orElse(null);
+        if (debit != null && debit.getStatus() != TransactionStatus.PENDING) {
+            return; // already settled; never release twice
+        }
+        Envelope envelope = envelopeRepository.findByIdForUpdate(p.envelopeId())
+                .orElseThrow(() -> new EntityNotFoundException("Envelope not found"));
+        envelope.setHeldAmount(safeAmount(envelope.getHeldAmount()).subtract(p.amount()).max(BigDecimal.ZERO));
+        envelope.setRemainingAmount(envelope.getRemainingAmount().add(p.amount()));
+        envelopeRepository.save(envelope);
+        if (debit != null) {
+            debit.setStatus(TransactionStatus.FAILED);
+            debit.setDescription(p.description() + " | Failed, returned to envelope");
+            transactionLogRepository.save(debit);
+        }
+        monnieCacheInvalidationService.evictUserIdentifierAfterCommit(envelope.getBudget().getUser().getEmail());
+        logger.warn("[P2P-RUBIES] Bank refused ₦{} from envelope {}; hold released. cause={}",
+                p.amount(), p.envelopeId(), cause.getMessage());
+    }
+
+    private void writeEnvelopeP2PLogs(Long senderId, Long recipientId, Long budgetId, Long envelopeId,
+                                      BigDecimal amount, String debitRef, String creditRef,
+                                      String providerName, String providerReference,
+                                      String description, String senderName, LocalDateTime now,
+                                      boolean includeDebit) {
+        if (includeDebit) {
+            transactionLogRepository.save(TransactionLog.builder()
+                    .userId(senderId)
+                    .budgetId(budgetId)
+                    .sourceEnvelopeId(envelopeId)
+                    .counterpartyUserId(recipientId)
+                    .amount(amount.negate())
+                    .fee(BigDecimal.ZERO)
+                    .transactionType(TransactionType.ENVELOPE_TO_USER)
+                    .status(TransactionStatus.COMPLETED)
+                    .reference(debitRef)
+                    .providerName(providerName)
+                    .providerReference(providerReference)
+                    .description(description)
+                    .createdAt(now)
+                    .build());
+        }
+        transactionLogRepository.save(TransactionLog.builder()
+                .userId(recipientId)
+                .counterpartyUserId(senderId)
                 .amount(amount)
                 .fee(BigDecimal.ZERO)
                 .transactionType(TransactionType.USER_TO_ENVELOPE)
                 .status(TransactionStatus.COMPLETED)
-                .reference(logCrRefPrefix + baseRef)
-                .providerName(logProviderName)
+                .reference(creditRef)
+                .providerName(providerName)
                 .providerReference(providerReference)
                 .description("Received from " + senderName)
                 .createdAt(now)
-                .build();
-        transactionLogRepository.save(recipientLog);
+                .build());
+    }
 
-//        notificationService.sendNotification(sender.getId().toString(), "Sent Ã¢â€šÂ¦" + amount + " to " + recipientName, NotificationType.ENVELOPE_TRANSFER, sourceEnvelope.getBudget().getId(), sourceEnvelope.getId(), "VIEW_ENVELOPE", "/envelopes/" + sourceEnvelope.getId());
-//        notificationService.sendNotification(recipient.getId().toString(), senderName + " sent you Ã¢â€šÂ¦" + amount, NotificationType.WALLET_DEPOSIT, null, null, "VIEW_WALLET", "/dashboard");
-
-        // Ã¢Å“â€¦ ADD NEW EVENT: Sender Notification
+    private void publishEnvelopeP2PEvents(Long senderId, Long recipientId, Envelope envelope, BigDecimal amount,
+                                          String senderName, String recipientName, boolean providerBacked) {
         Map<String, Object> senderParams = Map.of(
                 "amount", String.format("%,.2f", amount),
                 "recipient", recipientName,
-                "period", "today", // or logic to determine period
-                "remaining", String.format("%,.2f", sourceEnvelope.getRemainingAmount())
+                "period", "today",
+                "remaining", String.format("%,.2f", envelope.getRemainingAmount())
         );
-
         eventPublisher.publishEvent(new GenericNotificationEvent(
                 this,
-                sender.getId().toString(),
+                senderId.toString(),
                 NotificationType.ENVELOPE_TRANSFER,
                 senderParams,
-                sourceEnvelope.getBudget().getId(),
-                sourceEnvelope.getId(),
-                "/envelopes/" + sourceEnvelope.getId()
+                envelope.getBudget().getId(),
+                envelope.getId(),
+                "/envelopes/" + envelope.getId()
         ));
 
         // Activation journey off-switch: comment out this one invocation to
         // stop the first direct-spend completion push/email.
         activationJourneyNudgeService.nudgeAfterFirstDirectSpend(
-                sender.getId(),
-                sourceEnvelope.getBudget().getId(),
-                sourceEnvelope.getId());
+                senderId,
+                envelope.getBudget().getId(),
+                envelope.getId());
 
-        // Ã¢Å“â€¦ ADD NEW EVENT: Recipient Notification
-        if (!providerBackedP2p) {
-            // Rubies P2P recipient alerts are sent by the CR webhook after the balance is credited.
+        if (!providerBacked) {
             Map<String, Object> recipientParams = Map.of(
                     "amount", String.format("%,.2f", amount),
                     "senderName", senderName
             );
-
             eventPublisher.publishEvent(new GenericNotificationEvent(
                     this,
-                    recipient.getId().toString(),
-                    NotificationType.WALLET_DEPOSIT, // Or P2P_RECEIVED if you have it
+                    recipientId.toString(),
+                    NotificationType.WALLET_DEPOSIT,
                     recipientParams,
-                    null, // No budget context for recipient usually
+                    null,
                     null,
                     "/dashboard"
             ));
         }
-        try { beneficiaryService.addBeneficiary(sender.getId(), recipient.getEmail(), recipientName); } catch (Exception e) {}
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate envelopeTransactionTemplate;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.envelopeTransactionTemplate = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate envelopeTx() {
+        if (envelopeTransactionTemplate == null) {
+            throw new IllegalStateException("Transaction manager not set");
+        }
+        return envelopeTransactionTemplate;
     }
 
     // =========================================================================
     // 3. GET REMAINING LIMIT - FIXED Ã¢Å“â€¦
     // =========================================================================
+    @Transactional // may reset an ended budget's envelope
     public BigDecimal getRemainingLimit(Long envelopeId, String email) {
         Envelope envelope = envelopeRepository.findByIdAndBudget_UserEmail(envelopeId, email)
                 .orElseThrow(() -> new EntityNotFoundException("Envelope not found or not accessible: " + envelopeId));
@@ -947,7 +1026,14 @@ public class EnvelopeService {
         }
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    /**
+     * Envelope to a bank account. No database connection is held while a bank answers:
+     *   0. no transaction: account lookups, PIN, and the bank's account-name check;
+     *   1. short transaction: limits, fees from the wallet, hold on the envelope, logs;
+     *   2. the transfer request to the bank, outside any transaction;
+     *   3. short transaction: PROCESSING (settled later by webhook/TSQ, as before), or
+     *      on refusal undo exactly what step 1 took.
+     */
     public ExternalTransferResponse transferToExternal(
             Long sourceId,
             BudgetController.ExternalAccount externalAccount,
@@ -1001,6 +1087,140 @@ public class EnvelopeService {
         if (!userService.verifyTransactionPin(user, transactionPin)) {
             throw new IllegalArgumentException("Invalid transaction PIN");
         }
+        String resolvedName;
+        String bankName;
+        String bankCode;
+        String accountNumber;
+
+        if (isRubies) {
+            // OPay-style: bankCode and accountNumber are supplied in every transfer request.
+            if (isBlank(externalAccount.getBankCode())) {
+                throw new IllegalArgumentException("Bank code is required for Rubies transfers");
+            }
+            if (isBlank(externalAccount.getAccountNumber())) {
+                throw new IllegalArgumentException("Account number is required for Rubies transfers");
+            }
+            accountNumber = externalAccount.getAccountNumber().trim();
+            bankCode      = externalAccount.getBankCode().trim();
+            bankName      = isBlank(externalAccount.getBankName())
+                            ? bankCode
+                            : externalAccount.getBankName().trim();
+            // Name-enquiry against the destination bank via the Rubies gateway
+            resolvedName = walletService.resolveBankAccount(user.getId(), bankCode, accountNumber);
+            if (isBlank(resolvedName)) {
+                throw new IllegalArgumentException("Could not resolve account name — please verify the bank code and account number.");
+            }
+
+        } else if (providusExpressGateway.isEnabled()) {
+            resolvedName = resolveExternalRecipientName(externalAccount, linkedWallet);
+            bankName = externalAccount.getBankName();
+            bankCode = externalAccount.getBankCode() != null ? externalAccount.getBankCode().trim() : null;
+            accountNumber = externalAccount.getAccountNumber();
+
+            if (resolvedName == null) {
+                throw new IllegalArgumentException("Invalid Account Number");
+            }
+
+        } else {
+            resolvedName = String.valueOf(
+                    secureWaveBankInfo.getOrDefault("account_name", "Saved withdrawal account")
+            );
+
+            bankName = String.valueOf(
+                    secureWaveBankInfo.getOrDefault("bank_name", "Saved bank")
+            );
+
+            accountNumber = String.valueOf(
+                    secureWaveBankInfo.getOrDefault("account_number", "")
+            );
+
+            bankCode = null; // Not available for legacy SecureWave/Providus path
+
+            if (resolvedName.isBlank() || accountNumber.isBlank()) {
+                throw new IllegalStateException("Withdrawal bank info is incomplete. Please update your withdrawal bank.");
+            }
+        }
+
+        PendingExternal p = envelopeTx().execute(status -> startExternal(
+                sourceId, email, user.getId(), amount, isRubies, userWallet.getProviderWalletRef(),
+                withdrawalReason, resolvedName, bankName, bankCode, accountNumber));
+
+        String providerRef;
+        try {
+            String providerNarration = narration != null && !narration.trim().isEmpty()
+                    ? narration.trim()
+                    : "Transfer from " + p.sourceName();
+
+            if (isRubies) {
+                // OPay-style: supply destination bank details inline with every Rubies transfer.
+                // The envelope reference (EXT-UUID) is echoed back as paymentReference in the
+                // DR webhook, which settleExternalTransferIfExists() picks up to settle the envelope.
+                PaymentGateway rubiesGateway =
+                        paymentGatewayResolver.resolveByProviderName(RubiesGateway.PROVIDER_NAME);
+                providerRef = rubiesGateway.initiateTransferWithContext(
+                        userWallet.getProviderWalletRef(),
+                        walletService.resolveDisplayName(user),
+                        externalAccount.getBankCode(),
+                        bankName,
+                        accountNumber,
+                        resolvedName,
+                        amount,
+                        p.reference(),
+                        providerNarration
+                );
+                // NOTE: the markup fee is transferred to the Moniewise Rubies revenue wallet
+                // only after the SUCCESS webhook confirms delivery — handled in
+                // ExternalTransferSettlementService.settleExternalTransfer().
+            } else if (providusExpressGateway.isEnabled()) {
+                providerRef = initiateProvidusExternalTransfer(
+                        user, externalAccount, resolvedName, amount, p.reference(), providerNarration);
+            } else {
+                providerRef = paymentProvider.initiateWithdrawal(user.getEmail(), amount, providerNarration);
+            }
+        } catch (Exception e) {
+            logger.error("External transfer failed: {}", e.getMessage());
+            envelopeTx().executeWithoutResult(status -> failExternal(p, e));
+            // Sanitise provider-level float errors — don't expose internal float state to users.
+            String rawCause = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+            if (rawCause.contains("insufficient float")
+                    || rawCause.contains("not enough float")
+                    || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
+                throw new RuntimeException(
+                        "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
+            }
+            throw new RuntimeException("Transfer failed: " + e.getMessage());
+        }
+
+        envelopeTx().executeWithoutResult(status -> acceptExternal(p, providerRef, resolvedName));
+
+        // Rubies does NOT send DR webhooks for outbound NIP transfers.
+        // Fire an async TSQ poll (at 5s / 15s / 35s) once the PROCESSING state is saved,
+        // so the transfer settles within seconds rather than waiting for the 3-min scheduler cycle.
+        if (isRubies && !shouldAutoSettleExternalTransfer(p.providerName())) {
+            transferRecoveryScheduler.scheduleImmediateRecovery(p.reference(), providerRef);
+        }
+
+        return new ExternalTransferResponse(
+                p.reference(),
+                providerRef,
+                amount,
+                resolvedName,
+                bankName,
+                TransactionStatus.PROCESSING
+        );
+    }
+
+    /** What steps 2 and 3 need from step 1. Plain values only, no database objects. */
+    record PendingExternal(Long userId, Long sourceId, String sourceName, Long budgetId, String reference,
+                           String providerName, BigDecimal amount, BigDecimal totalFee,
+                           BigDecimal coveredFromReserve, String description, boolean hasFeeLog) {}
+
+    /** Step 1: limits, fees, hold and PENDING logs, in one short transaction. */
+    PendingExternal startExternal(Long sourceId, String email, Long userId, BigDecimal amount, boolean isRubies,
+                                  String providerWalletRef, String withdrawalReason,
+                                  String resolvedName, String bankName, String bankCode, String accountNumber) {
+        User user = userService.findByEmail(email);
+        Wallet userWallet = walletService.getWalletByUserId(userId);
         checkOutflow(user.getId(), amount, com.moniewise.moniewise_backend.aml.OutflowGuard.Channel.BUDGET_TO_BANK);
 
         Envelope source = envelopeRepository.findByIdAndBudgetUserEmailForUpdate(sourceId, email)
@@ -1073,8 +1293,10 @@ public class EnvelopeService {
 
         // Move fee reserve funds into wallet before the deduction so the user's
         // reserved fee cover helps pay transfer charges.
+        String myReference = "EXT-" + java.util.UUID.randomUUID().toString();
+        BigDecimal coveredFromReserve = BigDecimal.ZERO;
         try {
-            feeReserveService.coverFeesFromReserve(user.getId(), totalFee);
+            coveredFromReserve = feeReserveService.coverFeesFromReserve(user.getId(), totalFee, myReference);
         } catch (Exception e) {
             logger.warn("[FeeReserve] Reserve fee cover failed for user {} — fees from wallet only", user.getId(), e);
         }
@@ -1082,66 +1304,7 @@ public class EnvelopeService {
         // If the wallet can't cover them, this throws with a user-friendly message
         // before any envelope state is touched.
         walletService.deductTransferFee(user.getId(), totalFee, bankCharge, markupFee);
-//        String resolvedName = resolveExternalRecipientName(externalAccount, linkedWallet);
-//        if (resolvedName == null) {
-//            throw new IllegalArgumentException("Invalid Account Number");
-//        }
 
-        String resolvedName;
-        String bankName;
-        String bankCode;
-        String accountNumber;
-
-        if (isRubies) {
-            // OPay-style: bankCode and accountNumber are supplied in every transfer request.
-            if (isBlank(externalAccount.getBankCode())) {
-                throw new IllegalArgumentException("Bank code is required for Rubies transfers");
-            }
-            if (isBlank(externalAccount.getAccountNumber())) {
-                throw new IllegalArgumentException("Account number is required for Rubies transfers");
-            }
-            accountNumber = externalAccount.getAccountNumber().trim();
-            bankCode      = externalAccount.getBankCode().trim();
-            bankName      = isBlank(externalAccount.getBankName())
-                            ? bankCode
-                            : externalAccount.getBankName().trim();
-            // Name-enquiry against the destination bank via the Rubies gateway
-            resolvedName = walletService.resolveBankAccount(user.getId(), bankCode, accountNumber);
-            if (isBlank(resolvedName)) {
-                throw new IllegalArgumentException("Could not resolve account name — please verify the bank code and account number.");
-            }
-
-        } else if (providusExpressGateway.isEnabled()) {
-            resolvedName = resolveExternalRecipientName(externalAccount, linkedWallet);
-            bankName = externalAccount.getBankName();
-            bankCode = externalAccount.getBankCode() != null ? externalAccount.getBankCode().trim() : null;
-            accountNumber = externalAccount.getAccountNumber();
-
-            if (resolvedName == null) {
-                throw new IllegalArgumentException("Invalid Account Number");
-            }
-
-        } else {
-            resolvedName = String.valueOf(
-                    secureWaveBankInfo.getOrDefault("account_name", "Saved withdrawal account")
-            );
-
-            bankName = String.valueOf(
-                    secureWaveBankInfo.getOrDefault("bank_name", "Saved bank")
-            );
-
-            accountNumber = String.valueOf(
-                    secureWaveBankInfo.getOrDefault("account_number", "")
-            );
-
-            bankCode = null; // Not available for legacy SecureWave/Providus path
-
-            if (resolvedName.isBlank() || accountNumber.isBlank()) {
-                throw new IllegalStateException("Withdrawal bank info is incomplete. Please update your withdrawal bank.");
-            }
-        }
-
-        String myReference = "EXT-" + java.util.UUID.randomUUID().toString();
         String description;
         String type = (String) source.getConditions().getOrDefault("type", "");
 
@@ -1222,146 +1385,90 @@ public class EnvelopeService {
                     myReference, amount, resolvedName, bankName);
         }
 
-        String providerRef;
-        try {
-            String providerNarration = narration != null && !narration.trim().isEmpty()
-                    ? narration.trim()
-                    : "Transfer from " + source.getName();
+        return new PendingExternal(user.getId(), sourceId, source.getName(), source.getBudget().getId(),
+                myReference, providerName, amount, totalFee, coveredFromReserve, description, feeTxn != null);
+    }
 
-            if (isRubies) {
-                // OPay-style: supply destination bank details inline with every Rubies transfer.
-                // The envelope reference (EXT-UUID) is echoed back as paymentReference in the
-                // DR webhook, which settleExternalTransferIfExists() picks up to settle the envelope.
-                PaymentGateway rubiesGateway =
-                        paymentGatewayResolver.resolveByProviderName(RubiesGateway.PROVIDER_NAME);
-                providerRef = rubiesGateway.initiateTransferWithContext(
-                        userWallet.getProviderWalletRef(),
-                        walletService.resolveDisplayName(user),
-                        externalAccount.getBankCode(),
-                        bankName,
-                        accountNumber,
-                        resolvedName,
-                        amount,
-                        myReference,
-                        providerNarration
-                );
-                // NOTE: the markup fee is transferred to the Moniewise Rubies revenue wallet
-                // only after the SUCCESS webhook confirms delivery — handled in
-                // ExternalTransferSettlementService.settleExternalTransfer().
-            } else if (providusExpressGateway.isEnabled()) {
-                providerRef = initiateProvidusExternalTransfer(
-                        user,
-                        externalAccount,
-                        resolvedName,
-                        amount,
-                        myReference,
-                        providerNarration
-                );
-            } else {
-                providerRef = paymentProvider.initiateWithdrawal(
-                        user.getEmail(),
-                        amount,
-                        providerNarration
-                );
-            }
-            if (shouldAutoSettleExternalTransfer(providerName)) {
-                finalizeExternalTransferAcceptedWithoutWebhook(
-                        source.getId(),
-                        txn.getReference(),
-                        providerRef,
-                        amount   // fees already came from wallet; only envelope amount settles here
-                );
-                // SecureWave auto-settles immediately — mark the wallet fee log COMPLETED now.
-                // (For Rubies the settlement service handles this when TSQ confirms.)
-                transactionLogRepository.findByReference("WFT-" + myReference).ifPresent(wftLog -> {
-                    wftLog.setStatus(TransactionStatus.COMPLETED);
-                    transactionLogRepository.save(wftLog);
-                });
-            } else {
-                txn.setProviderReference(providerRef);
-                txn.setStatus(TransactionStatus.PROCESSING);
-                transactionLogRepository.save(txn);
-
-                // Rubies does NOT send DR webhooks for outbound NIP transfers.
-                // Fire an async TSQ poll immediately (at 5s / 15s / 35s) so the transfer
-                // settles within seconds rather than waiting for the 3-min scheduler cycle.
-                if (isRubies) {
-                    transferRecoveryScheduler.scheduleImmediateRecovery(
-                            txn.getReference(), providerRef);
-                }
-            }
-
-            if (feeTxn != null) {
-                feeTxn.setStatus(TransactionStatus.PROCESSING);
-                // NOTE: do NOT set providerReference on the FEE companion log.
-                // Both the main EXT- log and this FEE log would end up with the same
-                // provider_reference (Rubies session ID), causing
-                // IncorrectResultSizeDataAccessException when settleExternalTransferIfExists
-                // calls findByProviderReference(sessionId) — it finds 2 rows, not 1,
-                // and Spring Data throws. That exception causes the webhook to return 500,
-                // Rubies retries, same error, eventually stops — leaving EXT- records
-                // stuck in PROCESSING forever. The FEE record's status is updated by
-                // reference ("EXT-UUID-FEE") inside settleExternalTransfer anyway.
-                transactionLogRepository.save(feeTxn);
-            }
-
-            // Ã¢Å“â€¦ ADD NEW EVENT
-            Map<String, Object> params = Map.of(
-                    "amount", String.format("%,.2f", amount),
-                    "recipient", resolvedName
+    /** Step 3, provider accepted: PROCESSING until the webhook/TSQ settles it (unchanged). */
+    void acceptExternal(PendingExternal p, String providerRef, String resolvedName) {
+        TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference())
+                .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.reference()));
+        if (shouldAutoSettleExternalTransfer(p.providerName())) {
+            finalizeExternalTransferAcceptedWithoutWebhook(
+                    p.sourceId(),
+                    txn.getReference(),
+                    providerRef,
+                    p.amount()   // fees already came from wallet; only envelope amount settles here
             );
-
-            eventPublisher.publishEvent(new GenericNotificationEvent(
-                    this,
-                    user.getId().toString(),
-                    NotificationType.EXTERNAL_TRANSFER,
-                    params,
-                    source.getBudget().getId(),
-                    sourceId,
-                    "/envelopes/" + sourceId
-            ));
-        } catch (Exception e) {
-            logger.error("External transfer failed: {}", e.getMessage());
-//            source.setTotalRemainingAmount(source.getTotalRemainingAmount().add(amount));
-//            source.setRemainingAmount(source.getRemainingAmount().add(amount));
-//            envelopeRepository.save(source);
-
-            // Restore envelope: only `amount` was held (fees came from wallet).
-            // The @Transactional rollback will also undo the wallet fee deduction automatically.
-            source.setHeldAmount(safeAmount(source.getHeldAmount()).subtract(amount));
-            source.setRemainingAmount(source.getRemainingAmount().add(amount));
-
-            envelopeRepository.save(source);
-
-            txn.setStatus(TransactionStatus.FAILED);
-            txn.setDescription(description + " | Failed: " + e.getMessage());
+            // SecureWave auto-settles immediately — mark the wallet fee log COMPLETED now.
+            transactionLogRepository.findByReference("WFT-" + p.reference()).ifPresent(wftLog -> {
+                wftLog.setStatus(TransactionStatus.COMPLETED);
+                transactionLogRepository.save(wftLog);
+            });
+        } else {
+            txn.setProviderReference(providerRef);
+            txn.setStatus(TransactionStatus.PROCESSING);
             transactionLogRepository.save(txn);
-
-            if (feeTxn != null) {
-                feeTxn.setStatus(TransactionStatus.FAILED);
-                feeTxn.setDescription("External transfer fee failed/reversed for " + myReference);
-                transactionLogRepository.save(feeTxn);
-            }
-            // Sanitise provider-level float errors — don't expose internal float state to users.
-            String rawCause = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
-            if (rawCause.contains("insufficient float")
-                    || rawCause.contains("not enough float")
-                    || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
-                        "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
-            }
-            throw new RuntimeException("Transfer failed: " + e.getMessage());
         }
 
-        return new ExternalTransferResponse(
-                myReference,
-                providerRef,
-                amount,
-                resolvedName,
-//                externalAccount.getBankName(),
-                bankName,
-                TransactionStatus.PROCESSING
+        if (p.hasFeeLog()) {
+            // NOTE: do NOT set providerReference on the FEE companion log — two rows with the
+            // same provider_reference break settleExternalTransferIfExists (see history).
+            transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {
+                feeTxn.setStatus(TransactionStatus.PROCESSING);
+                transactionLogRepository.save(feeTxn);
+            });
+        }
+
+        Map<String, Object> params = Map.of(
+                "amount", String.format("%,.2f", p.amount()),
+                "recipient", resolvedName
         );
+        eventPublisher.publishEvent(new GenericNotificationEvent(
+                this,
+                p.userId().toString(),
+                NotificationType.EXTERNAL_TRANSFER,
+                params,
+                p.budgetId(),
+                p.sourceId(),
+                "/envelopes/" + p.sourceId()
+        ));
+    }
+
+    /**
+     * Step 3, provider refused: undo exactly what step 1 took (what the old single
+     * transaction's rollback did) — release the hold, refund the wallet fee in full,
+     * and mark the logs FAILED. No push: the app shows the error straight away.
+     */
+    void failExternal(PendingExternal p, Exception cause) {
+        TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference()).orElse(null);
+        if (txn != null && txn.getStatus() != TransactionStatus.PENDING) {
+            return; // already settled; never undo twice
+        }
+        Envelope source = envelopeRepository.findByIdForUpdate(p.sourceId())
+                .orElseThrow(() -> new EntityNotFoundException("Envelope not found"));
+        source.setHeldAmount(safeAmount(source.getHeldAmount()).subtract(p.amount()).max(BigDecimal.ZERO));
+        source.setRemainingAmount(source.getRemainingAmount().add(p.amount()));
+        envelopeRepository.save(source);
+
+        walletService.refundTransferFee(p.userId(), p.totalFee());
+        // The part of the fee the reserve paid goes back to the reserve, as the old rollback did.
+        feeReserveService.returnCoveredFees(p.userId(), p.coveredFromReserve(), p.reference());
+
+        if (txn != null) {
+            txn.setStatus(TransactionStatus.FAILED);
+            txn.setDescription(p.description() + " | Failed: " + cause.getMessage());
+            transactionLogRepository.save(txn);
+        }
+        transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {
+            feeTxn.setStatus(TransactionStatus.FAILED);
+            feeTxn.setDescription("External transfer fee failed/reversed for " + p.reference());
+            transactionLogRepository.save(feeTxn);
+        });
+        transactionLogRepository.findByReference("WFT-" + p.reference()).ifPresent(wft -> {
+            wft.setStatus(TransactionStatus.FAILED);
+            transactionLogRepository.save(wft);
+        });
     }
 
     private Wallet hydrateExternalAccountFromLinkedBank(BudgetController.ExternalAccount externalAccount, User user) {

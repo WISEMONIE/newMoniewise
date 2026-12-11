@@ -149,29 +149,88 @@ public class EnvelopeAutoTransferService {
         return buildResponse(config, envelope);
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    /**
+     * Sends an envelope's money to its saved bank account. No database connection is
+     * held while the bank answers:
+     *   1. short transaction: checks, fees, hold on the envelope, PENDING logs;
+     *   2. the transfer request to the bank, outside any transaction;
+     *   3. short transaction: PROCESSING (settled later by TSQ/webhook, as before), or
+     *      on refusal undo exactly what step 1 took, then rethrow so the scheduler retries.
+     */
     public void executeAutoTransfer(Long envelopeId) {
+        PendingAuto p = autoTx().execute(status -> startAutoTransfer(envelopeId));
+        if (p == null) {
+            return; // skipped; any notice was saved in step 1
+        }
+
+        String providerRef;
+        try {
+            PaymentGateway rubiesGateway = paymentGatewayResolver.resolveByProviderName(RubiesGateway.PROVIDER_NAME);
+            providerRef = rubiesGateway.initiateTransferWithContext(
+                    p.providerWalletRef(),
+                    p.senderName(),
+                    p.bankCode(),
+                    p.bankName(),
+                    p.accountNumber(),
+                    p.accountName(),
+                    p.amount(),
+                    p.reference(),
+                    "Auto-transfer from " + p.envelopeName()
+            );
+        } catch (RuntimeException e) {
+            autoTx().executeWithoutResult(status -> failAutoTransfer(p, e));
+            throw e;
+        }
+
+        autoTx().executeWithoutResult(status -> {
+            TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference())
+                    .orElseThrow(() -> new IllegalStateException("Pending auto-transfer log missing: " + p.reference()));
+            txn.setProviderReference(providerRef);
+            txn.setStatus(TransactionStatus.PROCESSING);
+            transactionLogRepository.save(txn);
+            transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {
+                feeTxn.setStatus(TransactionStatus.PROCESSING);
+                transactionLogRepository.save(feeTxn);
+            });
+            monnieCacheInvalidationService.evictUserAfterCommit(p.userId());
+        });
+
+        // After the PROCESSING state is saved, so the status poll can find it.
+        transferRecoveryScheduler.scheduleImmediateRecovery(p.reference(), providerRef);
+
+        logger.info("Auto-transfer initiated: envelope={}, amount=₦{}, ref={}, recipient={}",
+                envelopeId, p.amount(), p.reference(), p.accountName());
+    }
+
+    /** What steps 2 and 3 need from step 1. Plain values only, no database objects. */
+    record PendingAuto(Long userId, Long envelopeId, String envelopeName, String reference,
+                       BigDecimal amount, BigDecimal totalFee, BigDecimal coveredFromReserve,
+                       String providerWalletRef, String senderName,
+                       String bankCode, String bankName, String accountNumber, String accountName) {}
+
+    /** Step 1. Returns null when the transfer is skipped. */
+    PendingAuto startAutoTransfer(Long envelopeId) {
         Envelope envelope = envelopeRepository.findByIdForUpdate(envelopeId).orElse(null);
         if (envelope == null) {
             logger.warn("Auto-transfer: envelope {} not found", envelopeId);
-            return;
+            return null;
         }
 
         if (!Boolean.TRUE.equals(envelope.getIsAutomated())) {
             logger.info("Auto-transfer skipped for envelope {}: automation disabled", envelopeId);
-            return;
+            return null;
         }
 
         EnvelopeAutoTransfer config = autoTransferRepository.findByEnvelopeId(envelopeId).orElse(null);
         if (config == null) {
             logger.warn("Auto-transfer: no config for envelope {}", envelopeId);
-            return;
+            return null;
         }
 
         BigDecimal amount = envelope.getRemainingAmount();
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             logger.info("Auto-transfer skipped for envelope {}: no disbursed amount available", envelopeId);
-            return;
+            return null;
         }
 
         User user = config.getUser();
@@ -186,7 +245,7 @@ public class EnvelopeAutoTransferService {
                 logger.warn("Auto-transfer for envelope {} held: {}", envelopeId, blocked.getCode());
                 saveNotification(NotificationType.AUTO_TRANSFER_FAILED, envelope,
                         Map.of("envelopeName", safeName(envelope), "reason", blocked.getMessage()));
-                return;
+                return null;
             }
         }
 
@@ -196,7 +255,7 @@ public class EnvelopeAutoTransferService {
             logger.error("Auto-transfer: wallet not configured for user {}", userId);
             saveNotification(NotificationType.AUTO_TRANSFER_FAILED, envelope,
                     Map.of("envelopeName", safeName(envelope), "reason", "Wallet not configured"));
-            return;
+            return null;
         }
 
         boolean isRubies = RubiesGateway.PROVIDER_NAME.equalsIgnoreCase(wallet.getProviderName());
@@ -204,7 +263,7 @@ public class EnvelopeAutoTransferService {
             logger.error("Auto-transfer: only Rubies wallets are supported. User {} has {}", userId, wallet.getProviderName());
             saveNotification(NotificationType.AUTO_TRANSFER_FAILED, envelope,
                     Map.of("envelopeName", safeName(envelope), "reason", "Wallet provider not supported for auto-transfers"));
-            return;
+            return null;
         }
 
         WithdrawalQuoteResponse quote = walletService.quoteWithdrawal(amount, userId);
@@ -225,7 +284,7 @@ public class EnvelopeAutoTransferService {
                     Map.of("envelopeName", safeName(envelope),
                             "amount", String.format("%,.2f", amount),
                             "fee", String.format("%,.2f", totalFee)));
-            return;
+            return null;
         }
 
         BigDecimal availableVault = safeAmount(envelope.getTotalRemainingAmount())
@@ -237,20 +296,19 @@ public class EnvelopeAutoTransferService {
                     Map.of("envelopeName", safeName(envelope),
                             "amount", String.format("%,.2f", amount),
                             "fee", String.format("%,.2f", totalFee)));
-            return;
+            return null;
         }
 
         // Same order as a manual transfer: Fee Cover pays first, the wallet the rest.
-        if (feeReserveService != null) {
-            feeReserveService.coverFeesFromReserve(userId, totalFee);
-        }
+        String reference = "AUTO-EXT-" + UUID.randomUUID();
+        BigDecimal coveredFromReserve = feeReserveService != null
+                ? feeReserveService.coverFeesFromReserve(userId, totalFee, reference)
+                : BigDecimal.ZERO;
         walletService.deductTransferFee(userId, totalFee, bankCharge, markupFee);
 
         envelope.setRemainingAmount(envelope.getRemainingAmount().subtract(amount));
         envelope.setHeldAmount(safeAmount(envelope.getHeldAmount()).add(amount));
         envelopeRepository.save(envelope);
-
-        String reference = "AUTO-EXT-" + UUID.randomUUID();
 
         TransactionLog feeTxn = null;
         if (markupFee.compareTo(BigDecimal.ZERO) > 0) {
@@ -300,35 +358,55 @@ public class EnvelopeAutoTransferService {
                     reference, amount, config.getAccountName(), config.getBankName());
         }
 
-        PaymentGateway rubiesGateway = paymentGatewayResolver.resolveByProviderName(RubiesGateway.PROVIDER_NAME);
-        String providerRef = rubiesGateway.initiateTransferWithContext(
-                wallet.getProviderWalletRef(),
-                walletService.resolveDisplayName(user),
-                config.getBankCode(),
-                config.getBankName(),
-                config.getAccountNumber(),
-                config.getAccountName(),
-                amount,
-                reference,
-                "Auto-transfer from " + envelope.getName()
-        );
+        return new PendingAuto(userId, envelopeId, envelope.getName(), reference, amount, totalFee,
+                coveredFromReserve, wallet.getProviderWalletRef(), walletService.resolveDisplayName(user),
+                config.getBankCode(), config.getBankName(), config.getAccountNumber(), config.getAccountName());
+    }
 
-        txn.setProviderReference(providerRef);
-        txn.setStatus(TransactionStatus.PROCESSING);
-        transactionLogRepository.save(txn);
-
-        if (feeTxn != null) {
-            feeTxn.setStatus(TransactionStatus.PROCESSING);
-            transactionLogRepository.save(feeTxn);
+    /** Step 3, bank refused: undo exactly what step 1 took (what the old rollback did). */
+    void failAutoTransfer(PendingAuto p, RuntimeException cause) {
+        TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference()).orElse(null);
+        if (txn != null && txn.getStatus() != TransactionStatus.PENDING) {
+            return; // already settled; never undo twice
         }
+        Envelope envelope = envelopeRepository.findByIdForUpdate(p.envelopeId()).orElse(null);
+        if (envelope != null) {
+            envelope.setHeldAmount(safeAmount(envelope.getHeldAmount()).subtract(p.amount()).max(BigDecimal.ZERO));
+            envelope.setRemainingAmount(safeAmount(envelope.getRemainingAmount()).add(p.amount()));
+            envelopeRepository.save(envelope);
+        }
+        walletService.refundTransferFee(p.userId(), p.totalFee());
+        if (feeReserveService != null) {
+            feeReserveService.returnCoveredFees(p.userId(), p.coveredFromReserve(), p.reference());
+        }
+        if (txn != null) {
+            txn.setStatus(TransactionStatus.FAILED);
+            txn.setDescription(txn.getDescription() + " | Failed: " + cause.getMessage());
+            transactionLogRepository.save(txn);
+        }
+        transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {
+            feeTxn.setStatus(TransactionStatus.FAILED);
+            transactionLogRepository.save(feeTxn);
+        });
+        transactionLogRepository.findByReference("WFT-" + p.reference()).ifPresent(wft -> {
+            wft.setStatus(TransactionStatus.FAILED);
+            transactionLogRepository.save(wft);
+        });
+        monnieCacheInvalidationService.evictUserAfterCommit(p.userId());
+    }
 
-        transferRecoveryScheduler.scheduleImmediateRecovery(reference, providerRef);
+    private org.springframework.transaction.support.TransactionTemplate autoTransactionTemplate;
 
-        monnieCacheInvalidationService.evictUserAfterCommit(userId);
+    @org.springframework.beans.factory.annotation.Autowired
+    void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.autoTransactionTemplate = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
 
-
-        logger.info("Auto-transfer initiated: envelope={}, amount=₦{}, ref={}, recipient={}",
-                envelopeId, amount, reference, config.getAccountName());
+    private org.springframework.transaction.support.TransactionTemplate autoTx() {
+        if (autoTransactionTemplate == null) {
+            throw new IllegalStateException("Transaction manager not set");
+        }
+        return autoTransactionTemplate;
     }
 
     private BigDecimal feeCoverBalance(Long userId) {
