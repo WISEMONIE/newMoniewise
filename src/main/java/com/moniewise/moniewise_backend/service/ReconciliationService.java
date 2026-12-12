@@ -800,7 +800,6 @@ public class ReconciliationService {
         transactionLogRepository.save(log);
 
         monnieCacheInvalidationService.evictUserAfterCommit(lockedWallet.getUser().getId());
-        walletService.evictWalletCache(lockedWallet.getUser().getId());
         return true;
     }
 
