@@ -384,7 +384,6 @@ public class AmlCaseService {
         wallet.setStatus(status);
         wallet.setUpdatedAt(LocalDateTime.now(clock));
         walletRepository.save(wallet);
-        walletService.evictWalletCache(userId);
         LocalDateTime now = LocalDateTime.now(clock);
         holds.findByUserIdAndStatusInOrderByIdDesc(userId, InflowReviewService.HOLDING).forEach(h -> {
             h.addNote(staff, "Wallet " + status + ": " + reason, now);

@@ -10,13 +10,12 @@ import org.springframework.stereotype.Component;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Warms all Redis caches after the server finishes starting up.
+ * Warms the caches after the server finishes starting up.
  *
  * <h3>What gets warmed and why</h3>
  * <ul>
- *   <li><b>system_config</b> — every config row is bulk-loaded into Redis so
- *       the very first user request of the day reads from Redis (&lt; 5ms)
- *       instead of hitting the DB (10–50ms).</li>
+ *   <li><b>system_config</b> — every config row is read into memory, so the
+ *       first request does not wait for it.</li>
  *   <li><b>Bank list</b> — Rubies' bank-list API is called once at startup and
  *       the result stored in Redis for 24 hours. No user ever waits on a live
  *       upstream call; the bank picker opens instantly every time.</li>
@@ -65,7 +64,7 @@ public class CacheWarmupService implements ApplicationListener<ApplicationReadyE
     private void warmAll() {
         long start = System.currentTimeMillis();
 
-        // ── Step 1: system_config table → Redis ───────────────────────────────
+        // ── Step 1: system_config table → memory ──────────────────────────────
         // One DB round-trip for ALL config keys instead of N lazy round-trips.
         logger.info("[CacheWarmup] Warming system config...");
         systemConfigService.warmCache();
