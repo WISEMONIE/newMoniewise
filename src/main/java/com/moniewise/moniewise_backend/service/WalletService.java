@@ -105,12 +105,6 @@ public class WalletService {
     private static final String BANK_LIST_CACHE_PREFIX  = "bank_list:";
     private static final long   BANK_LIST_TTL_HOURS     = 24;
 
-    /** Short-lived cache for read-heavy GET /wallets calls (dashboard load etc.).
-     *  Only scalar response fields are cached — no JPA proxies, no lazy loading. */
-    private static final String WALLET_CACHE_PREFIX     = "wallet:snapshot:";
-    private static final long   WALLET_CACHE_TTL_SECS   = 30;
-    private static final String TOTAL_HOLDINGS_PREFIX   = "total_holdings:";
-
     /** Caches Rubies name-enquiry results so the same (bankCode, accountNumber) pair
      *  isn't resolved twice within a few minutes — e.g. once by the client's
      *  preview call and again by processWithdrawal()'s server-side re-verification. */
@@ -170,82 +164,39 @@ public class WalletService {
     }
 
     /**
-     * Fetches the wallet for a user, with a 30-second Redis cache.
+     * The user's wallet as it is in the database right now, for reading only.
      *
-     * <p>Only scalar fields (balance, currency, account details, status, provider)
-     * are cached as a plain JSON map — no JPA proxies, no lazy-loading risk.
-     * A full entity is reconstructed from the cached values on hit, so callers
-     * that need {@code wallet.getId()} or JPA relationships should call
-     * {@link #getWalletByUserIdUncached(Long)} directly (e.g. before mutations).
+     * <p>This used to be kept in Redis for 30 seconds. Redis answers in about
+     * 144ms and the database in a few, and a read between a debit and its commit
+     * could put the old balance back for the rest of those 30 seconds.
+     *
+     * <p>Returns a separate copy, not the live record: transfers read the wallet
+     * and lock it afterwards, and a live record would make the locked read reuse
+     * the earlier values. To change a wallet, use
+     * {@link WalletRepository#findByUserIdForUpdate(Long)}.
      */
     public Wallet getWalletByUserId(Long userId) {
-        String cacheKey = WALLET_CACHE_PREFIX + userId;
-        try {
-            String cached = redisTemplate.opsForValue().get(cacheKey);
-            if (cached != null) {
-                Map<String, Object> snap = objectMapper.readValue(cached,
-                        objectMapper.getTypeFactory().constructMapType(Map.class, String.class, Object.class));
-                Wallet w = new Wallet();
-                Object bal = snap.get("balance");
-                w.setBalance(bal != null ? new java.math.BigDecimal(bal.toString()) : java.math.BigDecimal.ZERO);
-                Object cur = snap.get("currency");
-                w.setCurrency(cur != null ? cur.toString() : "NGN");
-                Object acct = snap.get("accountNumber");
-                w.setAccountNumber(acct != null ? acct.toString() : null);
-                Object acctName = snap.get("accountName");
-                w.setAccountName(acctName != null ? acctName.toString() : null);
-                Object bank = snap.get("bankName");
-                w.setBankName(bank != null ? bank.toString() : null);
-                Object st = snap.get("status");
-                if (st != null) {
-                    try { w.setStatus(com.moniewise.moniewise_backend.enums.WalletStatus.valueOf(st.toString())); }
-                    catch (IllegalArgumentException ignored) {}
-                }
-                Object prov = snap.get("providerName");
-                w.setProviderName(prov != null ? prov.toString() : null);
-                Object provWalletRef = snap.get("providerWalletRef");
-                w.setProviderWalletRef(provWalletRef != null ? provWalletRef.toString() : null);
-                return w;
-            }
-        } catch (Exception e) {
-            logger.debug("[WalletCache] Cache miss or read error for userId={}: {}", userId, e.getMessage());
-        }
-
-        Wallet wallet = getWalletByUserIdUncached(userId);
-
-        try {
-            Map<String, Object> snap = new java.util.LinkedHashMap<>();
-            snap.put("balance",        wallet.getBalance() != null ? wallet.getBalance().toPlainString() : "0");
-            snap.put("currency",       wallet.getCurrency() != null ? wallet.getCurrency() : "NGN");
-            snap.put("accountNumber",  wallet.getAccountNumber());
-            snap.put("accountName",    wallet.getAccountName());
-            snap.put("bankName",       wallet.getBankName());
-            snap.put("status",            wallet.getStatus() != null ? wallet.getStatus().name() : "ACTIVE");
-            snap.put("providerName",      wallet.getProviderName());
-            snap.put("providerWalletRef", wallet.getProviderWalletRef());
-            redisTemplate.opsForValue().set(cacheKey, objectMapper.writeValueAsString(snap),
-                    WALLET_CACHE_TTL_SECS, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            logger.debug("[WalletCache] Failed to write cache for userId={}: {}", userId, e.getMessage());
-        }
-
-        return wallet;
-    }
-
-    /** Direct DB fetch — use before any mutation or when you need wallet.getId(). */
-    public Wallet getWalletByUserIdUncached(Long userId) {
-        return walletRepository.findByUserId(userId)
+        WalletRepository.WalletSnapshot now = walletRepository.findSnapshotByUserId(userId)
                 .orElseThrow(() -> new IllegalArgumentException("Wallet not found for user ID: " + userId));
-    }
-
-    /** Evict the wallet snapshot and total holdings from Redis after balance-affecting operations. */
-    public void evictWalletCache(Long userId) {
-        try {
-            redisTemplate.delete(WALLET_CACHE_PREFIX + userId);
-            redisTemplate.delete(TOTAL_HOLDINGS_PREFIX + userId);
-        } catch (Exception e) {
-            logger.debug("[WalletCache] Failed to evict cache for userId={}: {}", userId, e.getMessage());
-        }
+        Wallet wallet = new Wallet();
+        wallet.setId(now.getId());
+        wallet.setBalance(now.getBalance());
+        wallet.setCurrency(now.getCurrency());
+        wallet.setStatus(now.getStatus());
+        wallet.setAccountNumber(now.getAccountNumber());
+        wallet.setAccountName(now.getAccountName());
+        wallet.setBankName(now.getBankName());
+        wallet.setUpdatedAt(now.getUpdatedAt());
+        wallet.setOpenedAt(now.getOpenedAt());
+        wallet.setSettlementAccountNumber(now.getSettlementAccountNumber());
+        wallet.setSettlementBankCode(now.getSettlementBankCode());
+        wallet.setSettlementBankName(now.getSettlementBankName());
+        wallet.setSettlementAccountName(now.getSettlementAccountName());
+        wallet.setProviderName(now.getProviderName());
+        wallet.setProviderCustomerRef(now.getProviderCustomerRef());
+        wallet.setProviderWalletRef(now.getProviderWalletRef());
+        wallet.setProviderMetadata(now.getProviderMetadata());
+        return wallet;
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -254,16 +205,6 @@ public class WalletService {
     /** Everything the customer holds: free wallet money, budgets, savings and the fee reserve. */
     @Transactional(readOnly = true)
     public BigDecimal getTotalHoldings(Long userId) {
-        String cacheKey = TOTAL_HOLDINGS_PREFIX + userId;
-        try {
-            String cached = redisTemplate.opsForValue().get(cacheKey);
-            if (cached != null) {
-                return new BigDecimal(cached);
-            }
-        } catch (Exception e) {
-            logger.debug("[TotalHoldings] Cache miss for userId={}: {}", userId, e.getMessage());
-        }
-
         BigDecimal walletBalance = walletRepository.findByUserId(userId)
                 .map(w -> w.getBalance() != null ? w.getBalance() : BigDecimal.ZERO)
                 .orElse(BigDecimal.ZERO);
@@ -281,16 +222,7 @@ public class WalletService {
                         .map(r -> r.getBalance() != null ? r.getBalance() : BigDecimal.ZERO)
                         .orElse(BigDecimal.ZERO);
 
-        BigDecimal total = walletBalance.add(envelopeTotal).add(savingsTotal).add(feeReserve);
-
-        try {
-            redisTemplate.opsForValue().set(cacheKey, total.toPlainString(),
-                    WALLET_CACHE_TTL_SECS, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            logger.debug("[TotalHoldings] Failed to cache for userId={}: {}", userId, e.getMessage());
-        }
-
-        return total;
+        return walletBalance.add(envelopeTotal).add(savingsTotal).add(feeReserve);
     }
     public Map<String, Object> getLinkedBankInfo(Long userId, String email) {
         Wallet wallet = walletRepository.findByUserId(userId)
@@ -425,7 +357,6 @@ public class WalletService {
 
         logger.info("Deducted ₦{} from wallet for user {}", amount, userId);
         monnieCacheInvalidationService.evictUserAfterCommit(userId);
-        evictWalletCache(userId);
     }
 
     /**
@@ -454,7 +385,6 @@ public class WalletService {
         wallet.setUpdatedAt(LocalDateTime.now());
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(userId);
-        evictWalletCache(userId);
         logger.info("[FeeDeduct] ₦{} transfer fee deducted from wallet for user {} (NIP: ₦{}, markup: ₦{})",
                 totalFee, userId, bankCharge, markupFee);
     }
@@ -534,7 +464,6 @@ public class WalletService {
         wallet.setUpdatedAt(LocalDateTime.now());
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(userId);
-        evictWalletCache(userId);
         logger.info("[FeeRefund] ₦{} transfer fee refunded to wallet for user {} (transfer failed)",
                 totalFee, userId);
     }
@@ -571,7 +500,6 @@ public class WalletService {
                     throw new IllegalStateException("Wallet provider did not return an account number");
                 }
                 Wallet saved = self.saveOpenedWallet(user.getId(), virtualAccount, gateway.getProviderName());
-                evictWalletCache(user.getId());
                 return saved;
             } finally {
                 if (heldInRedis) {
@@ -711,7 +639,6 @@ public class WalletService {
 
             logger.info("Internal wallet balance-only funding applied for user {}", userId);
             monnieCacheInvalidationService.evictUserAfterCommit(userId);
-        evictWalletCache(userId);
             return;
         }
 
@@ -729,7 +656,6 @@ public class WalletService {
 
         logger.info("Internal Wallet Funding triggered for user {}", userId);
         monnieCacheInvalidationService.evictUserAfterCommit(userId);
-        evictWalletCache(userId);
     }
 
     public void fundWallet(Long userId, BigDecimal amount, String notificationMessage) {
@@ -1414,7 +1340,6 @@ public class WalletService {
         wallet.setLastBalanceSyncAt(LocalDateTime.now());
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(user.getId());
-        evictWalletCache(user.getId());
 
         TransactionLog log = new TransactionLog();
         log.setUserId(user.getId());
@@ -1895,7 +1820,6 @@ public class WalletService {
         wallet.setBalance(wallet.getBalance().subtract(amount));
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(userId);
-        evictWalletCache(userId);
     }
 
     @Transactional(readOnly = true)
@@ -2041,7 +1965,6 @@ public class WalletService {
             wallet.setUpdatedAt(LocalDateTime.now());
             walletRepository.save(wallet);
             monnieCacheInvalidationService.evictUserAfterCommit(withdrawal.getUserId());
-        evictWalletCache(withdrawal.getUserId());
 
             transactionLogRepository.findByReference(withdrawal.getClientReference()).ifPresent(logEntry -> {
                 logEntry.setStatus(TransactionStatus.REVERSED);
@@ -2105,7 +2028,6 @@ public class WalletService {
         wallet.setLastBalanceSyncAt(LocalDateTime.now());
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(withdrawal.getUserId());
-        evictWalletCache(withdrawal.getUserId());
 
         if (transactionLogRepository.findByReference(withdrawal.getClientReference()).isEmpty()) {
             BigDecimal stampDuty = RubiesGateway.PROVIDER_NAME.equalsIgnoreCase(wallet.getProviderName())
@@ -2650,7 +2572,6 @@ public class WalletService {
         Wallet savedWallet = walletRepository.save(wallet);
         if (savedWallet.getUser() != null && savedWallet.getUser().getId() != null) {
             monnieCacheInvalidationService.evictUserAfterCommit(savedWallet.getUser().getId());
-        evictWalletCache(savedWallet.getUser().getId());
         }
         return savedWallet;
     }
@@ -3126,7 +3047,6 @@ public class WalletService {
                     wallet.setUpdatedAt(LocalDateTime.now());
                     walletRepository.save(wallet);
                     monnieCacheInvalidationService.evictUserAfterCommit(userId);
-                    evictWalletCache(userId);
 
                     logger.info("[RUBIES-WEBHOOK] Bank reversal detected: ref={} amount=₦{} original_wd={} — wallet credited ₦{}",
                             reference, amount, wd.getClientReference(), wd.getTotalDebit());
@@ -3290,7 +3210,6 @@ public class WalletService {
         wallet.setLastBalanceSyncAt(LocalDateTime.now());
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(wallet.getUser().getId());
-        evictWalletCache(wallet.getUser().getId());
 
         completeRubiesP2pCreditLog(creditLog, sessionId);
         sendRubiesP2pCreditNotification(wallet.getUser().getId(), amount, creditLog, originatorName);

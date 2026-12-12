@@ -4,20 +4,24 @@ import com.moniewise.moniewise_backend.entity.SystemConfig;
 import com.moniewise.moniewise_backend.repository.SystemConfigRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.Duration;
-import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Typed access to the {@code system_config} table.
  *
- * <p>All values are cached in Redis with a 5-minute TTL. Cache is evicted on
- * every {@link #set} call. Falls back to DB when Redis is unreachable
- * (fail-open — same pattern as AbuseProtectionService).
+ * <p>The whole table is read in one query and kept in this server's memory for
+ * 30 seconds. A change through {@link #set} is seen here at once, and by any
+ * other running server within those 30 seconds. It was kept in Redis before,
+ * where every single value cost a separate 144ms trip.
  *
  * <h3>Well-known keys</h3>
  * Use the public constants below to avoid string literals scattered across the codebase.
@@ -26,8 +30,7 @@ import java.util.List;
 public class SystemConfigService {
 
     private static final Logger logger = LoggerFactory.getLogger(SystemConfigService.class);
-    private static final String CACHE_PREFIX = "syscfg:";
-    private static final Duration CACHE_TTL   = Duration.ofMinutes(5);
+    private static final long CACHE_NANOS = Duration.ofSeconds(30).toNanos();
     public static final BigDecimal DEFAULT_BUDGET_MIN_AMOUNT = new BigDecimal("5000");
 
     // ── Well-known config keys ─────────────────────────────────────────────────
@@ -206,11 +209,15 @@ public class SystemConfigService {
     // ──────────────────────────────────────────────────────────────────────────
 
     private final SystemConfigRepository repository;
-    private final StringRedisTemplate redis;
 
-    public SystemConfigService(SystemConfigRepository repository, StringRedisTemplate redis) {
+    private record Settings(Map<String, String> values, long loadedAt, long change) {}
+
+    private volatile Settings settings;
+    /** Goes up on every change. Settings read before the latest change are not used. */
+    private final AtomicLong changes = new AtomicLong();
+
+    public SystemConfigService(SystemConfigRepository repository) {
         this.repository = repository;
-        this.redis      = redis;
     }
 
     // ── Typed getters ─────────────────────────────────────────────────────────
@@ -220,15 +227,8 @@ public class SystemConfigService {
     }
 
     public String getString(String key, String defaultValue) {
-        String cached = getFromCache(key);
-        if (cached != null) return cached;
-
-        return repository.findByConfigKey(key)
-                .map(cfg -> {
-                    putInCache(key, cfg.getConfigValue());
-                    return cfg.getConfigValue();
-                })
-                .orElse(defaultValue);
+        String value = currentSettings().get(key);
+        return value != null ? value : defaultValue;
     }
 
     public BigDecimal getBigDecimal(String key, BigDecimal defaultValue) {
@@ -271,8 +271,7 @@ public class SystemConfigService {
     // ── Write ─────────────────────────────────────────────────────────────────
 
     /**
-     * Upserts a config entry and immediately evicts it from the Redis cache
-     * so the new value is visible within one DB round-trip.
+     * Upserts a config entry. The next read here sees the new value.
      */
     @Transactional
     public void set(String key, String value, String description) {
@@ -289,54 +288,48 @@ public class SystemConfigService {
         logger.info("[SystemConfig] key='{}' updated to '{}'", key, value);
     }
 
+    /**
+     * Makes the next read go to the database. Inside a transaction it does so
+     * again at the end, because a read before the commit may have kept the old
+     * value, or one that is then rolled back.
+     */
     public void evictCache(String key) {
-        try {
-            redis.delete(CACHE_PREFIX + key);
-        } catch (Exception e) {
-            logger.warn("[SystemConfig] Redis evict failed for key='{}': {}", key, e.getMessage());
+        changes.incrementAndGet();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    changes.incrementAndGet();
+                }
+            });
         }
     }
 
-    /**
-     * Bulk-loads every row in the system_config table into Redis in one shot.
-     * Called at server startup by CacheWarmupService so the very first request
-     * of the day hits Redis (< 5ms) rather than the DB (10–50ms).
-     *
-     * <p>Safe to call multiple times — existing Redis entries are simply overwritten.
-     */
+    /** Loads the settings at startup, so the first request does not wait for them. */
     public void warmCache() {
         try {
-            List<SystemConfig> all = repository.findAll();
-            int count = 0;
-            for (SystemConfig cfg : all) {
-                if (cfg.getConfigKey() != null && cfg.getConfigValue() != null) {
-                    putInCache(cfg.getConfigKey(), cfg.getConfigValue());
-                    count++;
-                }
+            logger.info("[SystemConfig] Loaded {} setting(s)", currentSettings().size());
+        } catch (Exception e) {
+            logger.warn("[SystemConfig] Startup load failed, will load on first use: {}", e.getMessage());
+        }
+    }
+
+    private Map<String, String> currentSettings() {
+        Settings held = settings;
+        if (held != null && held.change() == changes.get()
+                && System.nanoTime() - held.loadedAt() < CACHE_NANOS) {
+            return held.values();
+        }
+        // Both noted before reading, so a change made while reading is not missed.
+        long change = changes.get();
+        long loadedAt = System.nanoTime();
+        Map<String, String> values = new HashMap<>();
+        for (SystemConfig row : repository.findAll()) {
+            if (row.getConfigKey() != null && row.getConfigValue() != null) {
+                values.put(row.getConfigKey(), row.getConfigValue());
             }
-            logger.info("[SystemConfig] Warmed {} config key(s) into Redis", count);
-        } catch (Exception e) {
-            logger.warn("[SystemConfig] Startup cache warm failed — " +
-                    "keys will lazy-load on first use: {}", e.getMessage());
         }
-    }
-
-    // ── Redis helpers ─────────────────────────────────────────────────────────
-
-    private String getFromCache(String key) {
-        try {
-            return redis.opsForValue().get(CACHE_PREFIX + key);
-        } catch (Exception e) {
-            logger.warn("[SystemConfig] Redis get failed for key='{}': {}", key, e.getMessage());
-            return null;
-        }
-    }
-
-    private void putInCache(String key, String value) {
-        try {
-            redis.opsForValue().set(CACHE_PREFIX + key, value, CACHE_TTL);
-        } catch (Exception e) {
-            logger.warn("[SystemConfig] Redis put failed for key='{}': {}", key, e.getMessage());
-        }
+        settings = new Settings(values, loadedAt, change);
+        return values;
     }
 }
