@@ -30,6 +30,7 @@ public class KycService {
     private final UserRepository userRepository;
     private final SecureWavePaymentProvider secureWavePaymentProvider;
     private final RubiesGateway rubiesGateway;
+    private final com.moniewise.moniewise_backend.repository.BvnConfirmationRepository bvnConfirmationRepository;
 
     @Value("${moniewise.kyc.rubies-fallback.enabled:true}")
     private boolean rubiesBvnFallbackEnabled;
@@ -38,12 +39,14 @@ public class KycService {
             KycProfileRepository kycProfileRepository,
             UserRepository userRepository,
             SecureWavePaymentProvider secureWavePaymentProvider,
-            RubiesGateway rubiesGateway
+            RubiesGateway rubiesGateway,
+            com.moniewise.moniewise_backend.repository.BvnConfirmationRepository bvnConfirmationRepository
     ) {
         this.kycProfileRepository = kycProfileRepository;
         this.userRepository = userRepository;
         this.secureWavePaymentProvider = secureWavePaymentProvider;
         this.rubiesGateway = rubiesGateway;
+        this.bvnConfirmationRepository = bvnConfirmationRepository;
     }
 
     // ── Profile CRUD ──────────────────────────────────────────────────────────
@@ -113,20 +116,8 @@ public class KycService {
             return cached;
         }
 
-        // ── Guard 2: this BVN is already on an account ─────────────────────────
-        // Check our own records before SecureWave. A known BVN is not sent out.
-        rejectIfBvnOwnedBySomeoneElse(bvn, userId);
-
-        // Delegate to SecureWave first. Rubies fallback needs name details, so
-        // pass whatever verified/profile identity data we already have.
-        KycProfile stored = existing.orElse(null);
-        BvnVerificationResultDto result = verifyBvnWithSecureWaveFallback(
-                user.getEmail(),
-                user.getPhone(),
-                bvn,
-                firstNonBlank(suppliedFirstName, identityFirstName(user, stored)),
-                firstNonBlank(suppliedLastName, identityLastName(user, stored)),
-                firstNonBlank(suppliedDob, identityDob(user, stored)));
+        BvnVerificationResultDto result = check(
+                user, existing.orElse(null), bvn, suppliedFirstName, suppliedLastName, suppliedDob);
 
         bvnSaveTx().executeWithoutResult(status -> saveVerifiedBvn(userId, bvn, result));
 
@@ -136,6 +127,61 @@ public class KycService {
         result.setKycStatus(KycProfile.KycStatus.VERIFIED);
         result.setBvnVerified(true);
         return result;
+    }
+
+    /**
+     * Checks a BVN without saving anything, for the "Is this you?" step.
+     * {@link #saveConfirmedBvn} saves it once the customer says yes.
+     */
+    public BvnVerificationResultDto checkBvn(Long userId, String bvn, String suppliedFirstName,
+                                             String suppliedLastName, String suppliedDob) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new IllegalArgumentException("User not found: " + userId));
+        KycProfile stored = kycProfileRepository.findFirstByUserIdOrderByCreatedAtAsc(userId).orElse(null);
+        return check(user, stored, bvn, suppliedFirstName, suppliedLastName, suppliedDob);
+    }
+
+    private BvnVerificationResultDto check(User user, KycProfile stored, String bvn, String suppliedFirstName,
+                                           String suppliedLastName, String suppliedDob) {
+        // ── Guard 2: this BVN is already on an account ─────────────────────────
+        // Check our own records before SecureWave. A known BVN is not sent out.
+        rejectIfBvnOwnedBySomeoneElse(bvn, user.getId());
+
+        // Delegate to SecureWave first. Rubies fallback needs name details, so
+        // pass whatever verified/profile identity data we already have.
+        return verifyBvnWithSecureWaveFallback(
+                user.getEmail(),
+                user.getPhone(),
+                bvn,
+                firstNonBlank(suppliedFirstName, identityFirstName(user, stored)),
+                firstNonBlank(suppliedLastName, identityLastName(user, stored)),
+                firstNonBlank(suppliedDob, identityDob(user, stored)));
+    }
+
+    /**
+     * The customer said "Yes, that's me": saves the BVN, and the date of birth
+     * and gender on it. WalletOpeningService fills their name if they have none;
+     * a name they already use stays. Runs in the caller's transaction.
+     */
+    public void saveConfirmedBvn(Long userId, String bvn, BvnVerificationResultDto result) {
+        saveVerifiedBvn(userId, bvn, result);
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new IllegalArgumentException("User not found: " + userId));
+        Map<String, Object> profile = user.getProfileData() != null
+                ? new java.util.HashMap<>(user.getProfileData()) : new java.util.HashMap<>();
+        String dob = com.moniewise.moniewise_backend.utils.DateOfBirth.toIso(result.getDateOfBirth());
+        if (dob != null && dob.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            profile.put("dateOfBirth", dob);
+            profile.put("dob", java.util.Arrays.stream(dob.split("-")).map(Integer::valueOf).toList());
+        }
+        user.setProfileData(profile);
+        String gender = clean(result.getGender());
+        if (gender != null) {
+            String letter = gender.substring(0, 1).toUpperCase(Locale.ROOT);
+            if (letter.equals("M")) user.setGender(com.moniewise.moniewise_backend.enums.Gender.MALE);
+            if (letter.equals("F")) user.setGender(com.moniewise.moniewise_backend.enums.Gender.FEMALE);
+        }
+        userRepository.save(user);
     }
 
     /** Saves a verified BVN. Runs in its own short transaction on fresh copies of the rows. */
@@ -185,6 +231,7 @@ public class KycService {
         // Mirror the BVN onto the users table so createVirtualAccount() can use it
         user.setBvn(bvn);
         userRepository.save(user);
+        bvnConfirmationRepository.removeForUser(userId);
     }
 
     private org.springframework.transaction.support.TransactionTemplate bvnSaveTx;

@@ -21,4 +21,11 @@ public class BvnVerifyRequest {
     private String firstName;
     private String lastName;
     private String dateOfBirth;
+
+    /**
+     * True from apps that ask "Is this you?". The account then waits for
+     * POST /api/kyc/bvn/confirm. Older apps leave it out and the account
+     * opens from the check itself.
+     */
+    private boolean askFirst;
 }

@@ -232,6 +232,11 @@ public class WalletOpeningService {
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
+    /** True when the customer already has a bank account number. */
+    public boolean hasAccount(Long userId) {
+        return fundingWallet(userId).isPresent();
+    }
+
     private Optional<Wallet> fundingWallet(Long userId) {
         return walletRepository.findByUserId(userId).filter(WalletOpeningService::hasFundingAccount);
     }
