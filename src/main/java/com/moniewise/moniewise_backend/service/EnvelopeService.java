@@ -914,7 +914,7 @@ public class EnvelopeService {
      */
     @Transactional
     public void settleEnvelopeVas(Long envelopeId, BigDecimal amount) {
-        Envelope source = envelopeRepository.findById(envelopeId)
+        Envelope source = envelopeRepository.findByIdForUpdate(envelopeId)
                 .orElseThrow(() -> new EntityNotFoundException("Envelope not found: " + envelopeId));
 
         source.setHeldAmount(safeAmount(source.getHeldAmount()).subtract(amount).max(BigDecimal.ZERO));
@@ -939,7 +939,7 @@ public class EnvelopeService {
      */
     @Transactional
     public void releaseEnvelopeVasHold(Long envelopeId, BigDecimal amount) {
-        Envelope source = envelopeRepository.findById(envelopeId)
+        Envelope source = envelopeRepository.findByIdForUpdate(envelopeId)
                 .orElseThrow(() -> new EntityNotFoundException("Envelope not found: " + envelopeId));
 
         source.setRemainingAmount(safeAmount(source.getRemainingAmount()).add(amount));
@@ -1770,7 +1770,7 @@ public class EnvelopeService {
             throw new IllegalStateException("Disbursement expired");
         }
 
-        Envelope envelope = envelopeRepository.findByIdAndBudget_UserEmail(pd.getEnvelopeId(), email)
+        Envelope envelope = envelopeRepository.findByIdAndBudgetUserEmailForUpdate(pd.getEnvelopeId(), email)
                 .orElseThrow(() -> new SecurityException("Envelope not found or not accessible"));
 
         envelope.setRemainingAmount(envelope.getRemainingAmount().add(pd.getAmount()));

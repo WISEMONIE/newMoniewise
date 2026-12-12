@@ -1022,7 +1022,7 @@ public class BudgetService {
         //     hold the fee until activation so cancellation is a simple refund) ===
         Wallet revenueWallet = null;
         if (fee.compareTo(BigDecimal.ZERO) > 0 && !isScheduled) {
-            revenueWallet = walletRepository.findByRevenueWalletTrue()
+            revenueWallet = walletRepository.findRevenueWalletForUpdate()
                     .orElseThrow(() -> new RuntimeException("Revenue wallet not found"));
             revenueWallet.setBalance(revenueWallet.getBalance().add(fee));
             walletRepository.save(revenueWallet);
@@ -1371,7 +1371,7 @@ public class BudgetService {
         }
 
         User user = userService.findByEmail(email);
-        Budget budget = budgetRepository.findById(budgetId)
+        Budget budget = budgetRepository.findByIdForUpdate(budgetId)
                 .orElseThrow(() -> new IllegalArgumentException("Budget not found"));
         if (!budget.getUser().getId().equals(user.getId())) {
             throw new SecurityException("You do not have permission to top up this budget");
@@ -1395,7 +1395,8 @@ public class BudgetService {
 
         walletService.deductBalance(user.getId(), topupAmount);
 
-        List<Envelope> envelopes = envelopeRepository.findByBudgetId(budgetId);
+        List<Envelope> envelopes = envelopeRepository.findAllByIdInForUpdate(
+                envelopeRepository.findByBudgetId(budgetId).stream().map(Envelope::getId).collect(Collectors.toList()));
         if (envelopes.isEmpty()) {
             throw new IllegalArgumentException("No envelopes found in this budget");
         }
