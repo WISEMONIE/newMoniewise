@@ -111,7 +111,7 @@ public class SystemConfigController {
     /**
      * POST /admin/config/cache/evict/{key}
      *
-     * <p>Manually evicts the Redis cache for a key without changing its value.
+     * <p>Makes the next read of the settings go to the database, without changing a value.
      * Useful when the DB was updated directly (e.g. via SQL).
      */
     @PostMapping("/cache/evict/{key}")

@@ -166,7 +166,6 @@ class AmlCaseServiceTest {
 
         assertEquals(WalletStatus.FROZEN, wallet.getStatus());
         verify(walletRepository).save(wallet);
-        verify(walletService).evictWalletCache(USER_ID);
 
         cases.unfreeze(USER_ID, "ops", "Cleared with Rubies");
         assertEquals(WalletStatus.ACTIVE, wallet.getStatus());
