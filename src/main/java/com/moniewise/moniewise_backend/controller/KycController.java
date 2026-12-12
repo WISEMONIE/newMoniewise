@@ -2,8 +2,11 @@ package com.moniewise.moniewise_backend.controller;
 
 import com.moniewise.moniewise_backend.dto.KycProfileRequestDto;
 import com.moniewise.moniewise_backend.dto.KycProfileResponseDto;
+import com.moniewise.moniewise_backend.dto.request.BvnConfirmRequest;
 import com.moniewise.moniewise_backend.dto.request.BvnVerifyRequest;
+import com.moniewise.moniewise_backend.dto.response.BvnStateDto;
 import com.moniewise.moniewise_backend.dto.response.BvnVerificationResultDto;
+import com.moniewise.moniewise_backend.service.BvnConfirmationService;
 import com.moniewise.moniewise_backend.service.KycService;
 import com.moniewise.moniewise_backend.service.UserService;
 import com.moniewise.moniewise_backend.service.WalletOpeningService;
@@ -21,13 +24,16 @@ public class KycController {
     private final KycService kycService;
     private final UserService userService;
     private final WalletOpeningService walletOpeningService;
+    private final BvnConfirmationService bvnConfirmationService;
 
     public KycController(KycService kycService,
                          UserService userService,
-                         WalletOpeningService walletOpeningService) {
+                         WalletOpeningService walletOpeningService,
+                         BvnConfirmationService bvnConfirmationService) {
         this.kycService = kycService;
         this.userService = userService;
         this.walletOpeningService = walletOpeningService;
+        this.bvnConfirmationService = bvnConfirmationService;
     }
 
     /**
@@ -74,10 +80,18 @@ public class KycController {
      * info, residential info, enrolment details, and watchlist status.
      */
     @PostMapping("/bvn/verify")
-    public ResponseEntity<BvnVerificationResultDto> verifyBvn(
+    public ResponseEntity<?> verifyBvn(
             @AuthenticationPrincipal UserDetails userDetails,
             @Valid @RequestBody BvnVerifyRequest request) {
         Long userId = userService.getRequiredUserIdByEmail(userDetails.getUsername());
+        if (request.isAskFirst()) {
+            return ResponseEntity.ok(bvnConfirmationService.check(
+                    userId,
+                    request.getBvn(),
+                    request.getFirstName(),
+                    request.getLastName(),
+                    request.getDateOfBirth()));
+        }
         // email + phone come from the authenticated user's record. The client
         // sends the BVN, and the name fields only when the fallback needs them.
         BvnVerificationResultDto result = kycService.verifyBvnWithProvider(
@@ -93,5 +107,44 @@ public class KycController {
         // customer-safe reason and whether "Try again" can help.
         result.setWallet(walletOpeningService.openAfterBvnCheck(userId).toResponse());
         return ResponseEntity.ok(result);
+    }
+
+    /**
+     * Where the customer is between typing a BVN and having an account, so an
+     * app that was closed or lost its connection can carry on from there.
+     *
+     * <p>GET /api/kyc/bvn/state
+     */
+    @GetMapping("/bvn/state")
+    public ResponseEntity<BvnStateDto> bvnState(@AuthenticationPrincipal UserDetails userDetails) {
+        return ResponseEntity.ok(bvnConfirmationService.state(
+                userService.getRequiredUserIdByEmail(userDetails.getUsername())));
+    }
+
+    /**
+     * "Yes, that's me": opens the account. Safe to send again after a lost reply.
+     *
+     * <p>POST /api/kyc/bvn/confirm
+     */
+    @PostMapping("/bvn/confirm")
+    public ResponseEntity<BvnStateDto> confirmBvn(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @Valid @RequestBody BvnConfirmRequest request) {
+        return ResponseEntity.ok(bvnConfirmationService.confirm(
+                userService.getRequiredUserIdByEmail(userDetails.getUsername()), request.getConfirmationId()));
+    }
+
+    /**
+     * "No, change BVN": forgets the check. Nothing was opened or saved.
+     *
+     * <p>POST /api/kyc/bvn/reject
+     */
+    @PostMapping("/bvn/reject")
+    public ResponseEntity<Void> rejectBvn(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @Valid @RequestBody BvnConfirmRequest request) {
+        bvnConfirmationService.reject(
+                userService.getRequiredUserIdByEmail(userDetails.getUsername()), request.getConfirmationId());
+        return ResponseEntity.noContent().build();
     }
 }

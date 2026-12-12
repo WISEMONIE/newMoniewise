@@ -64,6 +64,17 @@ public class GlobalExceptionHandler {
         ));
     }
 
+    @ExceptionHandler(BvnConfirmationException.class)
+    public ResponseEntity<Map<String, Object>> handleBvnConfirmationGone(BvnConfirmationException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                "status", HttpStatus.CONFLICT.value(),
+                "code", BvnConfirmationException.CODE,
+                "error", ex.getMessage(),
+                "message", ex.getMessage(),
+                "timestamp", LocalDateTime.now().toString()
+        ));
+    }
+
     @ExceptionHandler(BvnFallbackIdentityRequiredException.class)
     public ResponseEntity<Map<String, Object>> handleBvnFallbackIdentity(
             BvnFallbackIdentityRequiredException ex) {

@@ -344,6 +344,7 @@ public class IncompleteSignupLifecycleManager {
         // Near-root tables (defensive — these users have neither by definition,
         // but running it keeps the purge symmetric with the manual script)
         deleteByUserId("kyc_profiles", params);
+        deleteByUserId("bvn_confirmations", params);
         deleteByUserId("wallets", params);
         // No ON DELETE CASCADE. Leaving these rows makes the users delete fail.
         deleteByUserId("user_events", params);
