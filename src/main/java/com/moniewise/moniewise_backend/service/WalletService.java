@@ -242,11 +242,14 @@ public class WalletService {
             String accountNumber = safeString(providerInfo.get("account_number"));
             String accountName = safeString(providerInfo.get("account_name"));
 
-            wallet.setSettlementBankName(bankName);
-            wallet.setSettlementBankCode(bankCode);
-            wallet.setSettlementAccountNumber(accountNumber);
-            wallet.setSettlementAccountName(accountName);
-            walletRepository.save(wallet);
+            // The bank call above can be slow: save onto a fresh copy so the balance is never put back.
+            tx().executeWithoutResult(status -> walletRepository.findByUserIdForUpdate(userId).ifPresent(fresh -> {
+                fresh.setSettlementBankName(bankName);
+                fresh.setSettlementBankCode(bankCode);
+                fresh.setSettlementAccountNumber(accountNumber);
+                fresh.setSettlementAccountName(accountName);
+                walletRepository.save(fresh);
+            }));
 
             return providerInfo;
         }
@@ -457,7 +460,7 @@ public class WalletService {
     @Transactional
     public void refundTransferFee(Long userId, BigDecimal totalFee) {
         if (totalFee == null || totalFee.compareTo(BigDecimal.ZERO) <= 0) return;
-        Wallet wallet = walletRepository.findByUserId(userId)
+        Wallet wallet = walletRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new IllegalArgumentException("Wallet not found for user " + userId));
         BigDecimal balance = wallet.getBalance() != null ? wallet.getBalance() : BigDecimal.ZERO;
         wallet.setBalance(balance.add(totalFee));
@@ -585,13 +588,13 @@ public class WalletService {
     }
 
     /**
-     * Loads the wallet inside the caller's session. Opening one returns a
-     * detached row, so this reads it again before any balance change.
+     * Locks the wallet before any balance change. Opening one returns a
+     * detached row, so this reads it again afterwards.
      */
     private Wallet walletReadyForFunding(User user) {
-        return walletRepository.findByUser(user).orElseGet(() -> {
+        return walletRepository.findByUserIdForUpdate(user.getId()).orElseGet(() -> {
             createWalletForUser(user);
-            return walletRepository.findByUserId(user.getId())
+            return walletRepository.findByUserIdForUpdate(user.getId())
                     .orElseThrow(() -> new IllegalStateException("Wallet was not saved"));
         });
     }
@@ -741,6 +744,10 @@ public class WalletService {
             throw new IllegalArgumentException("You cannot transfer to yourself");
         }
 
+        // Always lock the lower user id first, so two people paying each other never wait on one another.
+        if (recipient.getId() < sender.getId()) {
+            walletRepository.findByUserIdForUpdate(recipient.getId());
+        }
         Wallet senderWallet = walletRepository.findByUserIdForUpdate(sender.getId())
                 .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
 
@@ -1325,6 +1332,21 @@ public class WalletService {
             LocalDateTime time,
             boolean suppressNotification
     ) {
+        // Some callers have no transaction of their own; the wallet lock needs one.
+        tx().executeWithoutResult(status ->
+                creditFunding(email, netAmount, grossAmount, fee, ref, desc, time, suppressNotification));
+    }
+
+    private void creditFunding(
+            String email,
+            BigDecimal netAmount,
+            BigDecimal grossAmount,
+            BigDecimal fee,
+            String ref,
+            String desc,
+            LocalDateTime time,
+            boolean suppressNotification
+    ) {
         if (transactionLogRepository.existsByReference(ref)) {
             logger.info("Transaction {} already processed.", ref);
             return;
@@ -1334,6 +1356,12 @@ public class WalletService {
                 .orElseThrow(() -> new RuntimeException("User not found: " + email));
 
         Wallet wallet = walletReadyForFunding(user);
+
+        // The same deposit may have been added while this one waited for the wallet.
+        if (transactionLogRepository.existsByReference(ref)) {
+            logger.info("Transaction {} already processed.", ref);
+            return;
+        }
 
         wallet.setBalance(wallet.getBalance().add(netAmount));
         wallet.setUpdatedAt(LocalDateTime.now());
@@ -1810,7 +1838,7 @@ public class WalletService {
 
     @Transactional
     public void debitWalletForWithdrawal(Long userId, BigDecimal amount, String actionDescription) {
-        Wallet wallet = walletRepository.findByUserId(userId)
+        Wallet wallet = walletRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
 
         if (wallet.getBalance().compareTo(amount) < 0) {
@@ -2396,7 +2424,7 @@ public class WalletService {
                         if (revenueLogRepository.existsByDescriptionContaining(originalRef)) {
                             logger.info("[Rubies-Fee] Revenue already credited for ref={} — skipping duplicate", revRef);
                         } else {
-                            walletRepository.findByRevenueWalletTrue().ifPresent(revenueWallet -> {
+                            tx().executeWithoutResult(status -> walletRepository.findRevenueWalletForUpdate().ifPresent(revenueWallet -> {
                                 revenueWallet.setBalance(revenueWallet.getBalance().add(feeAmount));
                                 revenueWallet.setUpdatedAt(LocalDateTime.now());
                                 walletRepository.save(revenueWallet);
@@ -2417,7 +2445,7 @@ public class WalletService {
 
                                 logger.info("[Rubies-Fee] ₦{} {} credited to revenue wallet after successful collection. ref={}",
                                         feeAmount, label.toLowerCase(Locale.ROOT), revRef);
-                            });
+                            }));
                         }
                     } catch (Exception revEx) {
                         logger.error("[Rubies-Fee] Fee collected but revenue credit failed for ref={}: {}",
@@ -2473,7 +2501,7 @@ public class WalletService {
                                                           BigDecimal fee, long durationDays) {
         if (fee == null || fee.compareTo(BigDecimal.ZERO) <= 0) return;
 
-        Wallet revenueWallet = walletRepository.findByRevenueWalletTrue()
+        Wallet revenueWallet = walletRepository.findRevenueWalletForUpdate()
                 .orElse(null);
         if (revenueWallet == null) {
             logger.error("[Budget] Revenue wallet not found — cannot credit fee for activated budget {}", budgetId);
@@ -2999,6 +3027,9 @@ public class WalletService {
                 logger.error("[RUBIES-WEBHOOK] No wallet found for creditAccountNumber={}", creditAccountNumber);
                 return;
             }
+
+            // Locked before the "already processed" checks, so a repeated message is never added twice.
+            wallet = walletRepository.findByUserIdForUpdate(wallet.getUser().getId()).orElse(wallet);
 
             String sessionId = root.path("sessionId").asText(null);
             String originatorName = root.path("originatorName").asText(null);
