@@ -108,6 +108,8 @@ public class FeeReserveService {
 
     @Transactional
     public FeeReserve fundReserveForBudget(User user, Budget budget, List<Envelope> envelopes) {
+        walletRepository.findByUserIdForUpdate(user.getId()); // wallet before reserve, the same order everywhere
+        feeReserveRepository.findByUserIdForUpdate(user.getId());
         ReserveEstimationResult estimation = estimateForBudget(user, budget, envelopes);
 
         if (estimation.totalEstimatedFees.compareTo(BigDecimal.ZERO) <= 0) {
@@ -190,6 +192,7 @@ public class FeeReserveService {
     public BigDecimal coverFeesFromReserve(Long userId, BigDecimal feeAmount, String transferRef) {
         if (feeAmount == null || feeAmount.compareTo(BigDecimal.ZERO) <= 0) return BigDecimal.ZERO;
 
+        walletRepository.findByUserIdForUpdate(userId); // wallet before reserve, the same order everywhere
         FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
         if (reserve == null || reserve.getBalance().compareTo(BigDecimal.ZERO) <= 0) return BigDecimal.ZERO;
 
@@ -225,6 +228,7 @@ public class FeeReserveService {
     public void returnCoveredFees(Long userId, BigDecimal covered, String transferRef) {
         if (covered == null || covered.compareTo(BigDecimal.ZERO) <= 0) return;
         if (transferRef != null && feeReserveTransactionRepository.existsByReference(RETURN_PREFIX + transferRef)) return;
+        walletRepository.findByUserIdForUpdate(userId); // wallet before reserve, the same order everywhere
         FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
         if (reserve == null) return;
         Wallet wallet = walletRepository.findByUserIdForUpdate(userId)
@@ -288,7 +292,8 @@ public class FeeReserveService {
 
     @Transactional
     public void releaseForBudget(Long userId, Long budgetId) {
-        FeeReserve reserve = feeReserveRepository.findByUserId(userId).orElse(null);
+        walletRepository.findByUserIdForUpdate(userId); // wallet before reserve, the same order everywhere
+        FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
         if (reserve == null) return;
 
         BigDecimal budgetEstimate = feeReserveEstimateRepository.sumEstimatedTotalByBudgetId(budgetId);
