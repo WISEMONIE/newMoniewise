@@ -64,12 +64,35 @@ public class WalletController {
     @GetMapping
     public ResponseEntity<?> getMyWallet(Authentication authentication) {
         User user = currentUser(authentication.getName());
-        Long userId = user.getId();
+        return ResponseEntity.ok(walletResponse(user, walletWithAccount(user.getId())));
+    }
 
-        Wallet wallet = walletWithAccount(userId);
+    /**
+     * The same answer as GET /wallets for the home screen, or null when there is
+     * no account number yet. GET /wallets would then ask the bank to open one,
+     * and the rest of the home screen must not wait for that.
+     */
+    WalletResponse openedWallet(Authentication authentication) {
+        User user = currentUser(authentication.getName());
+        Wallet wallet;
+        try {
+            wallet = walletService.getWalletByUserId(user.getId());
+        } catch (IllegalArgumentException missing) {
+            return null;
+        }
+        return hasAccountNumber(wallet) ? walletResponse(user, wallet) : null;
+    }
+
+    private static boolean hasAccountNumber(Wallet wallet) {
+        String number = wallet.getAccountNumber();
+        return number != null && number.trim().matches("\\d{10}");
+    }
+
+    private WalletResponse walletResponse(User user, Wallet wallet) {
+        Long userId = user.getId();
         BigDecimal totalHoldings = walletService.getTotalHoldings(userId);
 
-        return ResponseEntity.ok(new WalletResponse(
+        return new WalletResponse(
                 wallet.getBalance(),
                 wallet.getCurrency(),
                 wallet.getAccountNumber(),
@@ -80,7 +103,7 @@ public class WalletController {
                 wallet.getProviderName(),
                 totalHoldings,
                 walletOpeningRestriction(userId)
-        ));
+        );
     }
 
     /**
@@ -108,8 +131,7 @@ public class WalletController {
             return walletOpeningService.tryOpenFromVerifiedKyc(userId, "Wallet read")
                     .orElseThrow(() -> missing);
         }
-        String number = wallet.getAccountNumber();
-        if (number == null || !number.trim().matches("\\d{10}")) {
+        if (!hasAccountNumber(wallet)) {
             return walletOpeningService.tryOpenFromVerifiedKyc(userId, "Wallet read").orElse(wallet);
         }
         return wallet;
