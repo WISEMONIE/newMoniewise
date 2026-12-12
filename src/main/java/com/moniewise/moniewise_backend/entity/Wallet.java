@@ -6,6 +6,7 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.Type;
 import org.hibernate.annotations.TypeDef;
 
@@ -15,7 +16,9 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.Map;
 
+// Only changed columns are saved, so saving a bank name can never write an old balance back.
 @Entity
+@DynamicUpdate
 @Table(name = "wallets")
 @TypeDef(name = "jsonb", typeClass = JsonBinaryType.class)
 @Getter

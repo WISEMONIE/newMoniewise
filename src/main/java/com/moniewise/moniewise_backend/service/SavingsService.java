@@ -392,7 +392,7 @@ public class SavingsService {
 
     @Transactional(rollbackFor = Exception.class)
     public SavingsGoal triggerEnvelopeSweep(String userEmail, Long envelopeId) {
-        Envelope envelope = envelopeRepository.findByIdAndBudget_UserEmail(envelopeId, userEmail)
+        Envelope envelope = envelopeRepository.findByIdAndBudgetUserEmailForUpdate(envelopeId, userEmail)
                 .orElseThrow(() -> new IllegalArgumentException("Envelope not found or does not belong to you."));
 
         Map<String, Object> conditions = envelope.getConditions();
