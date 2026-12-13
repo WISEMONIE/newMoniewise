@@ -101,7 +101,7 @@ public class SecurityConfig {
                 .antMatchers("/site-admin/auth/logout").authenticated()
                 .antMatchers("/admin/**").hasRole("ADMIN")   // URL-level guard (defence-in-depth alongside @PreAuthorize)
                 .antMatchers("/auth/logout", "/auth/refresh", "/auth/delete").authenticated()
-                .antMatchers("/users/**", "/notifications/**", "/disbursements/**", "/transactions/**", "/legal/**", "/ai/**", "/budgets/**", "/envelopes/**", "/wallets/**", "/transactions/pin/**", "/beneficiaries/**", "/savings/**", "/analytics/**", "/badges/**").authenticated()
+                .antMatchers("/users/**", "/notifications/**", "/disbursements/**", "/transactions/**", "/transfers/**", "/legal/**", "/ai/**", "/budgets/**", "/envelopes/**", "/wallets/**", "/transactions/pin/**", "/beneficiaries/**", "/savings/**", "/analytics/**", "/badges/**").authenticated()
                 .antMatchers(HttpMethod.PATCH, "/users/tnc").authenticated()
                 .anyRequest().authenticated()
                 .and()
@@ -139,7 +139,7 @@ public class SecurityConfig {
             configuration.setAllowedOrigins(origins);
         }
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        configuration.setAllowedHeaders(Arrays.asList("Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Signature", "monnify-signature", "X-App-Platform", "X-App-Version", "X-App-Build", "X-Device-Id", "X-Device-Name"));
+        configuration.setAllowedHeaders(Arrays.asList("Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "X-Signature", "monnify-signature", "X-App-Platform", "X-App-Version", "X-App-Build", "X-Device-Id", "X-Device-Name", com.moniewise.moniewise_backend.service.TransferOnceService.HEADER));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

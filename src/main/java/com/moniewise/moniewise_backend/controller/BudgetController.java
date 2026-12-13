@@ -7,6 +7,7 @@ import com.moniewise.moniewise_backend.dto.response.BudgetResponse;
 import com.moniewise.moniewise_backend.dto.response.EnvelopeResponse;
 import com.moniewise.moniewise_backend.entity.ScheduledTask;
 import com.moniewise.moniewise_backend.entity.User;
+import com.moniewise.moniewise_backend.exception.AlreadySentException;
 import com.moniewise.moniewise_backend.exception.InsufficientFundsException;
 import com.moniewise.moniewise_backend.repository.BudgetRepository;
 import com.moniewise.moniewise_backend.repository.ScheduledTaskRepository;
@@ -101,12 +102,15 @@ public class BudgetController {
         try {
             BudgetResponse response = budgetService.createBudget(request, email);
             return new ResponseEntity<>(response, HttpStatus.CREATED);
+        } catch (AlreadySentException repeat) {
+            throw repeat; // the global handler adds what the app reads
         } catch (InsufficientFundsException e) {
             logger.warn("Budget creation blocked for user {} due to insufficient funds: {}", email, e.getMessage());
             Map<String, Object> body = insufficientBudgetCreationFundsBody(e);
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                     .body(body);
-        } catch (IllegalArgumentException e) {
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
+            // Never as a server error: the app takes that for a lost answer and hides the reason.
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
             logger.error("Error creating budget for user {}", email, e);
@@ -268,6 +272,7 @@ public class BudgetController {
         private Double amount;
         private String withdrawalReason;
         private String narration;
+        @lombok.ToString.Exclude // never in a log
         private String transactionPin;
     }
 
@@ -287,6 +292,8 @@ public class BudgetController {
             Double amount = Double.valueOf(requestBody.get("amount").toString());
             budgetService.topUpBudget(id, amount, email);
             return ResponseEntity.ok("Budget topped up successfully");
+        } catch (AlreadySentException repeat) {
+            throw repeat; // the global handler adds what the app reads
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(e.getMessage());
         } catch (com.moniewise.moniewise_backend.exception.InsufficientFundsException e) {

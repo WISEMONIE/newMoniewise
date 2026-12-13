@@ -11,12 +11,16 @@ import com.moniewise.moniewise_backend.enums.TransactionType;
 import com.moniewise.moniewise_backend.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -114,8 +118,77 @@ public class TransactionService {
         this.presentation = presentation;
     }
 
-    @Transactional
+    private TransactionTemplate oneTransaction;
+
+    @Autowired
+    void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.oneTransaction = new TransactionTemplate(transactionManager);
+    }
+
+    /**
+     * The request and our decision are saved first, on their own. The money is then sent outside any
+     * transaction: once the bank has it, an error here must not undo what we know about it.
+     */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public WithdrawalInitiationResponseDto initiateWithdrawal(Long userId, WithdrawalRequest request) {
+        TransactionDecision decided = oneTransaction.execute(status -> decideWithdrawal(userId, request));
+        Long requestId = decided.getTransactionRequest().getId();
+
+        if (decided.getDecision() == TransactionDecision.Decision.BLOCK) {
+            return new WithdrawalInitiationResponseDto(
+                    false,
+                    decided.getDecision(),
+                    "BLOCKED",
+                    "Transaction blocked",
+                    requestId,
+                    null,
+                    request.getAmount(),
+                    request.getAmount(),
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO,
+                    request.getAmount(),
+                    BigDecimal.ZERO,
+                    BigDecimal.ZERO
+            );
+        }
+
+        Withdrawal withdrawal;
+        try {
+            withdrawal = walletService.processWithdrawal(userId, request);
+        } catch (RuntimeException e) {
+            closeRequest(requestId, TransactionRequest.Status.FAILED);
+            throw e;
+        }
+        closeRequest(requestId, TransactionRequest.Status.COMPLETED);
+
+        BigDecimal bankCharge = withdrawal.getTotalDebit()
+                .subtract(withdrawal.getAmount())
+                .subtract(withdrawal.getFeeAmount());
+        BigDecimal remainingBalance = walletService.getWalletByUserId(userId).getBalance();
+
+        return new WithdrawalInitiationResponseDto(
+                true,
+                decided.getDecision(),
+                null,
+                null,
+                requestId,
+                withdrawal.getClientReference(),
+                withdrawal.getAmount(),
+                withdrawal.getAmount(),
+                withdrawal.getFeeAmount(),
+                bankCharge,
+                withdrawal.getTotalDebit(),
+                withdrawal.getRecipientReceives(),
+                remainingBalance
+        );
+    }
+
+    private void closeRequest(Long requestId, TransactionRequest.Status result) {
+        oneTransaction.executeWithoutResult(status ->
+                transactionRequestRepository.findById(requestId).ifPresent(r -> r.setStatus(result)));
+    }
+
+    private TransactionDecision decideWithdrawal(Long userId, WithdrawalRequest request) {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new IllegalArgumentException("User not found"));
 
@@ -140,53 +213,9 @@ public class TransactionService {
         if (decision == TransactionDecision.Decision.BLOCK) {
             txDecision.setReasonCode("BLOCKED");
             txDecision.setReasonMessage("Transaction blocked by decision engine");
-        }
-        transactionDecisionRepository.save(txDecision);
-
-        if (decision == TransactionDecision.Decision.BLOCK) {
             txRequest.setStatus(TransactionRequest.Status.BLOCKED);
-            transactionRequestRepository.save(txRequest);
-            return new WithdrawalInitiationResponseDto(
-                    false,
-                    decision,
-                    "BLOCKED",
-                    "Transaction blocked",
-                    txRequest.getId(),
-                    null,
-                    request.getAmount(),
-                    request.getAmount(),
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO,
-                    request.getAmount(),
-                    BigDecimal.ZERO,
-                    BigDecimal.ZERO
-            );
         }
-
-        Withdrawal withdrawal = walletService.processWithdrawal(userId, request);
-        txRequest.setStatus(TransactionRequest.Status.COMPLETED);
-        transactionRequestRepository.save(txRequest);
-
-        BigDecimal bankCharge = withdrawal.getTotalDebit()
-                .subtract(withdrawal.getAmount())
-                .subtract(withdrawal.getFeeAmount());
-        BigDecimal remainingBalance = walletService.getWalletByUserId(userId).getBalance();
-
-        return new WithdrawalInitiationResponseDto(
-                true,
-                decision,
-                null,
-                null,
-                txRequest.getId(),
-                withdrawal.getClientReference(),
-                withdrawal.getAmount(),
-                withdrawal.getAmount(),
-                withdrawal.getFeeAmount(),
-                bankCharge,
-                withdrawal.getTotalDebit(),
-                withdrawal.getRecipientReceives(),
-                remainingBalance
-        );
+        return transactionDecisionRepository.save(txDecision);
     }
 
     @Transactional

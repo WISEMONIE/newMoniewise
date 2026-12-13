@@ -19,7 +19,7 @@ import java.util.Set;
  * <ul>
  *   <li>{@code "00"} — success / settled</li>
  *   <li>{@code "09"}, {@code "90"}, {@code "99"} — pending (poll TSQ)</li>
- *   <li>anything else — failed</li>
+ *   <li>anything else — refused only when the code plainly says so, otherwise unknown</li>
  * </ul>
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -63,12 +63,11 @@ public class RubiesFundTransferResponse {
     }
 
     public boolean isPending() {
-        return PENDING_CODES.contains(responseCode);
+        return responseCode != null && PENDING_CODES.contains(responseCode);
     }
 
-    public boolean isFailed() {
-        return !isSuccess() && !isPending();
-    }
+    // There is no isFailed() on purpose: "not success and not pending" is not the same as "not paid".
+    // The gateway decides that, code by code.
 
     // ── Getters & Setters ─────────────────────────────────────────────────────
 

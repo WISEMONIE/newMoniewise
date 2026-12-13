@@ -14,17 +14,14 @@ import java.util.Set;
  * {@code data} wrapper (an earlier dev-sandbox assumption that doesn't match
  * the production schema).
  *
- * <p>Status logic in the gateway relies solely on {@link #isSuccess()} /
- * {@link #isPending()} / {@link #isFailed()}, which are driven by the
- * top-level {@code responseCode} — so flattening this DTO carries zero
- * functional risk to existing call sites (nothing ever called
- * {@code getData()} on this class).
+ * <p>The gateway reads the top-level {@code responseCode} first, then
+ * {@code transactionStatus} beside a "00".
  *
  * <p>Response codes:
  * <ul>
  *   <li>{@code "00"} — success / settled</li>
  *   <li>{@code "09"}, {@code "90"}, {@code "99"} — pending (keep polling)</li>
- *   <li>anything else — failed</li>
+ *   <li>anything else — not paid only when the code plainly says so, otherwise we don't know</li>
  * </ul>
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -81,12 +78,11 @@ public class RubiesTsqResponse {
     }
 
     public boolean isPending() {
-        return PENDING_CODES.contains(responseCode);
+        return responseCode != null && PENDING_CODES.contains(responseCode);
     }
 
-    public boolean isFailed() {
-        return !isSuccess() && !isPending();
-    }
+    // There is no isFailed() on purpose: "not success and not pending" is not the same as "not paid".
+    // The gateway decides that, code by code.
 
     // ── Getters & Setters ─────────────────────────────────────────────────────
 

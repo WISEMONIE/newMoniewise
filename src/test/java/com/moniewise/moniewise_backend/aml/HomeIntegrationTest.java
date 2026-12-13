@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.firebase.messaging.FirebaseMessaging;
 import com.moniewise.moniewise_backend.dto.request.BudgetRequest;
 import com.moniewise.moniewise_backend.dto.request.EnvelopeRequest;
+import com.moniewise.moniewise_backend.dto.request.P2PTransferRequest;
 import com.moniewise.moniewise_backend.entity.User;
 import com.moniewise.moniewise_backend.entity.Wallet;
 import com.moniewise.moniewise_backend.enums.Role;
@@ -15,6 +16,7 @@ import com.moniewise.moniewise_backend.repository.WalletRepository;
 import com.moniewise.moniewise_backend.security.JwtUtil;
 import com.moniewise.moniewise_backend.service.AuthSessionService;
 import com.moniewise.moniewise_backend.service.BudgetService;
+import com.moniewise.moniewise_backend.service.EnvelopeService;
 import com.moniewise.moniewise_backend.service.SystemConfigService;
 import com.moniewise.moniewise_backend.service.UserService;
 import com.moniewise.moniewise_backend.service.WalletOpeningService;
@@ -32,6 +34,7 @@ import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.CannotCreateTransactionException;
 
@@ -82,6 +85,7 @@ class HomeIntegrationTest {
     @Autowired private UserRepository users;
     @Autowired private WalletRepository wallets;
     @Autowired private UserService userService;
+    @Autowired private EnvelopeService envelopes;
     @Autowired private AuthSessionService sessions;
     @Autowired private JwtUtil jwt;
     @Autowired private SystemConfigService config;
@@ -225,6 +229,26 @@ class HomeIntegrationTest {
         ok("/home");
         jdbc.update("UPDATE wallets SET balance = 250 WHERE user_id = ?", customer.getId());
         assertEquals(0, new BigDecimal("250").compareTo(ok("/home").at("/wallet/balance").decimalValue()));
+    }
+
+    /** Sending to a friend from a budget used to leave its card on the old amount. */
+    @Test
+    void theBudgetCardShowsWhatIsReallyLeft() throws Exception {
+        User friend = newUser("BOLA ADE");
+        giveWallet(friend, null, "0");
+        jdbc.update("UPDATE wallets SET provider_name = 'INTERNAL', provider_wallet_ref = NULL WHERE user_id = ?", friend.getId());
+        jdbc.update("UPDATE users SET transaction_pin = ? WHERE id = ?", new BCryptPasswordEncoder(4).encode("1234"), customer.getId());
+        P2PTransferRequest send = new P2PTransferRequest();
+        send.setSourceEnvelopeId(jdbc.queryForObject(
+                "SELECT e.id FROM envelopes e JOIN budgets b ON b.id = e.budget_id WHERE b.user_id = ?", Long.class, customer.getId()));
+        send.setRecipientIdentity(friend.getEmail());
+        send.setAmount(new BigDecimal("3000"));
+        send.setTransactionPin("1234");
+        envelopes.transferToMonieWiseUser(send, customer.getEmail());
+
+        JsonNode card = ok("/home").at("/dashboard/budgets/active/0");
+        assertEquals(0, new BigDecimal("7000").compareTo(card.get("remainingAmount").decimalValue()), card.toString());
+        assertEquals(0, new BigDecimal("3000").compareTo(card.get("spentAmount").decimalValue()), card.toString());
     }
 
     @Test

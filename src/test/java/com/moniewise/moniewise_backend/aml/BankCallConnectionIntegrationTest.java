@@ -250,17 +250,28 @@ class BankCallConnectionIntegrationTest {
     }
 
     @Test
-    void theWatchReportsOnlyTransfersStuckInPending() {
+    void theWatchReportsOnlyTransfersTheBankIsNotClearAbout() {
         String tag = UUID.randomUUID().toString().substring(0, 8);
-        saveLog("WP2P-RB-DB-" + tag + "-stuck", TransactionStatus.PENDING, 20);   // stuck
-        saveLog("WP2P-RB-DB-" + tag + "-fresh", TransactionStatus.PENDING, 2);    // still in flight
-        saveLog("WP2P-RB-DB-" + tag + "-done", TransactionStatus.COMPLETED, 20);  // settled
+        // The bank never answered: reported after half an hour, until then we are still asking it.
+        saveLog("WP2P-RB-DB-" + tag + "-stuck", TransactionStatus.PENDING, 40);
+        saveLog("WP2P-RB-DB-" + tag + "-fresh", TransactionStatus.PENDING, 20);
+        saveLog("WP2P-RB-DB-" + tag + "-done", TransactionStatus.COMPLETED, 40);
+        saveLog("EXT-" + tag + "-stuck-FEE", TransactionStatus.PENDING, 40); // the transfer itself is reported
+        saveLog("WD-" + tag + "-stuck", TransactionStatus.PROCESSING, 41, "RUBIES", null);
+        saveLog("WD-" + tag + "-otherbank", TransactionStatus.PROCESSING, 41, "PROVIDUS", null);
+        // The bank accepted it but never confirmed: reported after two hours.
+        saveLog("WD-" + tag + "-accepted", TransactionStatus.PROCESSING, 100, "RUBIES", "SESSION-1");
+        saveLog("WD-" + tag + "-slow", TransactionStatus.PROCESSING, 150, "RUBIES", "SESSION-2");
+        saveLog("EXT-" + tag + "-slow", TransactionStatus.PROCESSING, 160, "RUBIES", "SESSION-3");
+        // From before withdrawals were asked about. Nobody wants hundreds of alerts for those.
+        saveLog("WD-" + tag + "-old", TransactionStatus.PROCESSING, 2 * 24 * 60, "RUBIES", "SESSION-4");
 
         List<String> found = jdbc.queryForList(
                 com.moniewise.moniewise_backend.service.StuckPendingTransferWatch.STUCK_PENDING_SQL)
                 .stream().map(r -> String.valueOf(r.get("reference"))).filter(r -> r.contains(tag)).toList();
 
-        assertEquals(List.of("WP2P-RB-DB-" + tag + "-stuck"), found);
+        assertEquals(List.of("EXT-" + tag + "-slow", "WD-" + tag + "-slow",
+                "WD-" + tag + "-stuck", "WP2P-RB-DB-" + tag + "-stuck"), found);
     }
 
     @Autowired private com.moniewise.moniewise_backend.service.StuckPendingTransferWatch watch;
@@ -272,7 +283,7 @@ class BankCallConnectionIntegrationTest {
         users.saveAndFlush(admin);
         String tag = UUID.randomUUID().toString().substring(0, 8);
         String ref = "WP2P-RB-DB-" + tag + "-stuck";
-        saveLog(ref, TransactionStatus.PENDING, 20);
+        saveLog(ref, TransactionStatus.PENDING, 40);
         BigDecimal walletBefore = wallets.findByUserId(sender.getId()).orElseThrow().getBalance();
 
         watch.report();
@@ -287,6 +298,11 @@ class BankCallConnectionIntegrationTest {
     }
 
     private void saveLog(String reference, TransactionStatus status, int minutesAgo) {
+        saveLog(reference, status, minutesAgo, null, null);
+    }
+
+    private void saveLog(String reference, TransactionStatus status, int minutesAgo,
+                         String providerName, String providerReference) {
         logs.saveAndFlush(TransactionLog.builder()
                 .userId(sender.getId())
                 .amount(new BigDecimal("-100"))
@@ -294,6 +310,8 @@ class BankCallConnectionIntegrationTest {
                 .transactionType(com.moniewise.moniewise_backend.enums.TransactionType.WALLET_TO_USER)
                 .status(status)
                 .reference(reference)
+                .providerName(providerName)
+                .providerReference(providerReference)
                 .description("watch test")
                 .createdAt(LocalDateTime.now().minusMinutes(minutesAgo))
                 .build());

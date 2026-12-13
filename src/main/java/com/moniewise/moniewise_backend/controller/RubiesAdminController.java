@@ -3,11 +3,12 @@ package com.moniewise.moniewise_backend.controller;
 import com.moniewise.moniewise_backend.entity.TransactionLog;
 import com.moniewise.moniewise_backend.entity.Wallet;
 import com.moniewise.moniewise_backend.enums.TransactionStatus;
+import com.moniewise.moniewise_backend.exception.EntityNotFoundException;
 import com.moniewise.moniewise_backend.psp.rubies.RubiesGateway;
 import com.moniewise.moniewise_backend.repository.TransactionLogRepository;
 import com.moniewise.moniewise_backend.repository.WalletRepository;
 import com.moniewise.moniewise_backend.service.BudgetFeeBackfillService;
-import com.moniewise.moniewise_backend.service.ExternalTransferSettlementService;
+import com.moniewise.moniewise_backend.service.ProcessingTransferRecoveryScheduler;
 import com.moniewise.moniewise_backend.service.SystemConfigService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,20 +44,20 @@ public class RubiesAdminController {
     private final SystemConfigService systemConfig;
     private final WalletRepository walletRepository;
     private final TransactionLogRepository transactionLogRepository;
-    private final ExternalTransferSettlementService settlementService;
+    private final ProcessingTransferRecoveryScheduler transferFollowUps;
     private final BudgetFeeBackfillService budgetFeeBackfillService;
 
     public RubiesAdminController(RubiesGateway rubiesGateway,
                                  SystemConfigService systemConfig,
                                  WalletRepository walletRepository,
                                  TransactionLogRepository transactionLogRepository,
-                                 ExternalTransferSettlementService settlementService,
+                                 ProcessingTransferRecoveryScheduler transferFollowUps,
                                  BudgetFeeBackfillService budgetFeeBackfillService) {
         this.rubiesGateway            = rubiesGateway;
         this.systemConfig             = systemConfig;
         this.walletRepository         = walletRepository;
         this.transactionLogRepository = transactionLogRepository;
-        this.settlementService        = settlementService;
+        this.transferFollowUps        = transferFollowUps;
         this.budgetFeeBackfillService = budgetFeeBackfillService;
     }
 
@@ -389,18 +390,23 @@ public class RubiesAdminController {
     /**
      * POST /admin/rubies/settle/{reference}
      *
-     * <p>Manually settles a single envelope external transfer that is stuck in
-     * {@code PROCESSING} status — typically because the Rubies DR webhook was
-     * rejected (HTTP 500) due to the duplicate {@code provider_reference} bug
-     * and Rubies stopped retrying.
+     * <p>Closes one transfer that stayed open, AFTER you checked with the bank what happened to it.
+     * Works for every kind: wallet, budget, savings and automatic transfers, to a bank or to a friend.
+     * With {@code paid=true} (the default) it is marked as sent. With {@code paid=false} the customer
+     * gets the money and the fee back. The stuck-transfer alert names the reference to use.
      *
-     * <p>Safe to call multiple times — settlement is idempotent (already-COMPLETED
-     * or already-FAILED records are skipped).
+     * <p>Safe to call multiple times — a transfer that is already finished is not changed.
      *
-     * <p>Example: {@code POST /admin/rubies/settle/EXT-414693cd-5d01-44b9-b4eb-86c5acf23bc8}
+     * <p>Examples:
+     * <pre>
+     * POST /admin/rubies/settle/EXT-414693cd-5d01-44b9-b4eb-86c5acf23bc8
+     * POST /admin/rubies/settle/WD-12-1700000000000?paid=false
+     * </pre>
      */
     @PostMapping("/settle/{reference}")
-    public ResponseEntity<?> settleTransfer(@PathVariable String reference) {
+    public ResponseEntity<?> settleTransfer(@PathVariable String reference,
+                                            @RequestParam(defaultValue = "true") boolean paid,
+                                            Authentication admin) {
         if (isBlank(reference)) {
             return ResponseEntity.badRequest().body(Map.of("error", "reference is required"));
         }
@@ -410,81 +416,61 @@ public class RubiesAdminController {
             return ResponseEntity.notFound().build();
         }
 
-        if (txn.getSourceEnvelopeId() == null) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "error", "Transaction is not an envelope external transfer (sourceEnvelopeId is null)"
-            ));
+        String previousStatus = txn.getStatus().name();
+        boolean changed;
+        try {
+            changed = transferFollowUps.closeByHand(reference, paid, admin == null ? "an admin" : admin.getName());
+        } catch (EntityNotFoundException notATransfer) {
+            return ResponseEntity.badRequest().body(Map.of("error", "This transaction is not a bank transfer"));
         }
 
-        String previousStatus = txn.getStatus().name();
-        settlementService.settleExternalTransfer(reference, "SUCCESS");
-
-        // Re-load to get updated status
-        TransactionLog updated = transactionLogRepository.findByReference(reference).orElse(txn);
-        logger.info("[Admin] Manual settlement: ref={} {} → {}", reference, previousStatus, updated.getStatus());
-
+        // By id: a transfer to a friend takes the bank's reference when it is finished.
+        TransactionLog updated = transactionLogRepository.findById(txn.getId()).orElse(txn);
         return ResponseEntity.ok(Map.of(
                 "reference",     reference,
                 "previousStatus", previousStatus,
                 "newStatus",     updated.getStatus().name(),
-                "message",       previousStatus.equals(updated.getStatus().name())
-                                 ? "Already settled — no change."
-                                 : "Settled successfully."
+                "message",       !changed ? "Already settled — no change."
+                                 : paid ? "Settled successfully." : "The customer got the money back."
         ));
     }
 
     /**
      * POST /admin/rubies/settle-stuck
      *
-     * <p>Batch-settles ALL envelope external transfers that are stuck in
-     * {@code PROCESSING} status.  Calls {@code settleExternalTransfer(ref, "SUCCESS")}
-     * for each one.
+     * <p>Asks the bank now about ALL envelope-to-bank transfers still in {@code PROCESSING}, instead
+     * of waiting for the next run of the follow-up job. Paid ones are completed, refused ones are
+     * refunded, and those the bank is not clear about stay as they are.
      *
-     * <p>Use this after deploying the provider_reference duplicate-fix to clean up
-     * all the EXT- records that were left stuck because the DR webhook kept returning
-     * HTTP 500 (IncorrectResultSizeDataAccessException on the FEE companion log) and
-     * Rubies eventually stopped retrying.
-     *
-     * <p>Only settles transfers confirmed on the Rubies dashboard (i.e. call this
-     * after you have visually confirmed the transfers succeeded on Rubies' side).
+     * <p>To close one that the bank's answers leave open, check it with the bank and use
+     * {@code /admin/rubies/settle/{reference}}.
      */
     @PostMapping("/settle-stuck")
     public ResponseEntity<?> settleStuckTransfers() {
-        // Find all PROCESSING envelope external transfers
-        java.util.List<TransactionLog> stuck = transactionLogRepository
-                .findAll()
-                .stream()
-                .filter(t -> t.getStatus() == TransactionStatus.PROCESSING
-                        && t.getSourceEnvelopeId() != null
-                        && t.getReference() != null
-                        && !t.getReference().endsWith("-FEE"))
-                .collect(java.util.stream.Collectors.toList());
+        java.util.List<String> stuck =
+                transactionLogRepository.findReferencesOfProcessingEnvelopeTransfers(LocalDateTime.now());
 
-        int settled = 0;
-        int skipped = 0;
         java.util.List<String> settledRefs = new java.util.ArrayList<>();
         java.util.List<String> errorRefs   = new java.util.ArrayList<>();
 
-        for (TransactionLog txn : stuck) {
-            try {
-                settlementService.settleExternalTransfer(txn.getReference(), "SUCCESS");
-                settledRefs.add(txn.getReference());
-                settled++;
-                logger.info("[Admin] Batch-settled stuck transfer: ref={}", txn.getReference());
-            } catch (Exception e) {
-                errorRefs.add(txn.getReference() + " (" + e.getMessage() + ")");
-                skipped++;
-                logger.warn("[Admin] Could not settle ref={}: {}", txn.getReference(), e.getMessage());
+        for (String reference : stuck) {
+            transferFollowUps.checkNow(reference);
+            TransactionStatus now = transactionLogRepository.findByReference(reference)
+                    .map(TransactionLog::getStatus).orElse(null);
+            if (now == TransactionStatus.PROCESSING) {
+                errorRefs.add(reference + " (the bank has not confirmed it yet)");
+            } else {
+                settledRefs.add(now == TransactionStatus.COMPLETED ? reference : reference + " (not paid, refunded)");
             }
         }
 
         return ResponseEntity.ok(Map.of(
                 "totalFound",  stuck.size(),
-                "settled",     settled,
-                "errors",      skipped,
+                "settled",     settledRefs.size(),
+                "errors",      errorRefs.size(),
                 "settledRefs", settledRefs,
                 "errorRefs",   errorRefs,
-                "message",     settled + " transfer(s) settled, " + skipped + " error(s)."
+                "message",     settledRefs.size() + " transfer(s) settled, " + errorRefs.size() + " still open."
         ));
     }
 

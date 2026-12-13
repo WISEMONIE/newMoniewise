@@ -1,6 +1,7 @@
 package com.moniewise.moniewise_backend.dto.request;
 
 import lombok.Data;
+import lombok.ToString;
 import java.math.BigDecimal;
 
 /**
@@ -13,5 +14,6 @@ public class SavingsP2PTransferRequest {
     private String recipientIdentity; // Email OR Phone
     private BigDecimal amount;
     private String note;              // Optional description
+    @ToString.Exclude // never in a log
     private String transactionPin;
 }

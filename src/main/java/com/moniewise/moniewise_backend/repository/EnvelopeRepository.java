@@ -33,6 +33,16 @@ public interface EnvelopeRepository extends JpaRepository<Envelope, Long> {
             @Param("statuses") Collection<BudgetStatus> statuses);
     @Query("SELECT e FROM Envelope e WHERE e.budget.id = :budgetId")
     List<Envelope> findByBudgetId(Long budgetId);
+
+    /**
+     * Waits for any transfer leaving this budget to be saved, and keeps new ones waiting until the
+     * caller is done. Call it before locking the budget itself: transfers go in that order too, so
+     * the two never end up waiting for each other.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT e FROM Envelope e WHERE e.budget.id = :budgetId ORDER BY e.id ASC")
+    List<Envelope> findByBudgetIdForUpdate(@Param("budgetId") Long budgetId);
+
     Optional<Envelope> findById(Long id);
 
     Optional<Envelope> findByIdAndBudget_UserEmail(Long id, String email);

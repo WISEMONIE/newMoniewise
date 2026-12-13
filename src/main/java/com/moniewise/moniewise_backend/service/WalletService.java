@@ -16,6 +16,7 @@ import com.moniewise.moniewise_backend.exception.InsufficientFundsException;
 import com.moniewise.moniewise_backend.psp.PaymentGateway;
 import com.moniewise.moniewise_backend.psp.PaymentGatewayResolver;
 import com.moniewise.moniewise_backend.psp.ProvidusExpressGateway;
+import com.moniewise.moniewise_backend.psp.TransferOutcomeUnknownException;
 import com.moniewise.moniewise_backend.entity.RevenueLog;
 import com.moniewise.moniewise_backend.repository.EnvelopeRepository;
 import com.moniewise.moniewise_backend.repository.RevenueLogRepository;
@@ -57,6 +58,26 @@ public class WalletService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
     private com.moniewise.moniewise_backend.aml.OutflowGuard outflowGuard;
+
+    private TransferOnceService transferOnce;
+    private ProcessingTransferRecoveryScheduler transferFollowUps;
+
+    @Autowired
+    void setTransferOnce(TransferOnceService transferOnce) {
+        this.transferOnce = transferOnce;
+    }
+
+    @Autowired
+    void setTransferFollowUps(@Lazy ProcessingTransferRecoveryScheduler transferFollowUps) {
+        this.transferFollowUps = transferFollowUps;
+    }
+
+    private ExternalTransferSettlementService externalTransferSettlement;
+
+    @Autowired
+    void setExternalTransferSettlement(@Lazy ExternalTransferSettlementService externalTransferSettlement) {
+        this.externalTransferSettlement = externalTransferSettlement;
+    }
 
     private void checkOutflow(Long userId, java.math.BigDecimal amount,
                               com.moniewise.moniewise_backend.aml.OutflowGuard.Channel channel) {
@@ -677,12 +698,15 @@ public class WalletService {
      *   2. bank call, outside any transaction;
      *   3. short transaction: record the result (COMPLETED, or refund and FAILED).
      * Transfers between internal wallets need no bank call and finish in step 1.
+     *
+     * @return COMPLETED, or PROCESSING when the bank's answer was lost. The money then stays taken
+     *         until {@link ProcessingTransferRecoveryScheduler} has found out what happened.
      */
-    public void transferFromWalletToUser(com.moniewise.moniewise_backend.dto.request.WalletP2PTransferRequest request,
-                                         String senderEmail) {
+    public TransactionStatus transferFromWalletToUser(com.moniewise.moniewise_backend.dto.request.WalletP2PTransferRequest request,
+                                                      String senderEmail) {
         PendingWalletP2P pending = tx().execute(status -> startWalletP2P(request, senderEmail));
         if (pending == null) {
-            return; // internal transfer, already complete
+            return TransactionStatus.COMPLETED; // internal transfer, already complete
         }
 
         String providerReference;
@@ -700,8 +724,13 @@ public class WalletService {
                     pending.reference(),
                     "Wisemonie Wallet P2P: " + pending.senderName() + " to " + pending.recipientName()
             );
+        } catch (TransferOutcomeUnknownException unknown) {
+            logger.error("[Wallet-P2P] The bank's answer was lost, the money stays held: ref={} cause={}",
+                    pending.reference(), unknown.getMessage());
+            transferFollowUps.scheduleImmediateRecovery(pending.debitLogRef(), null);
+            return TransactionStatus.PROCESSING;
         } catch (RuntimeException ex) {
-            tx().executeWithoutResult(status -> failWalletP2P(pending, ex));
+            tx().executeWithoutResult(status -> failWalletP2P(pending, ex.getMessage()));
             String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
             if (rawCause.contains("insufficient float") || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
@@ -711,15 +740,56 @@ public class WalletService {
             throw ex;
         }
 
-        tx().executeWithoutResult(status -> completeWalletP2P(pending, providerReference));
+        try {
+            tx().executeWithoutResult(status -> completeWalletP2P(pending, providerReference));
+        } catch (RuntimeException ours) {
+            // The bank has paid, so this is our problem and never a refund. The follow-up finishes it.
+            logger.error("[Wallet-P2P] Sent, but the result was not saved: ref={} sessionId={}",
+                    pending.reference(), providerReference, ours);
+            transferFollowUps.scheduleImmediateRecovery(pending.debitLogRef(), null);
+            return TransactionStatus.PROCESSING;
+        }
+        return TransactionStatus.COMPLETED;
     }
 
     /** What step 2 and 3 need from step 1. Plain values only, no database objects. */
-    record PendingWalletP2P(Long senderId, Long recipientId, BigDecimal amount, String reference,
+    record PendingWalletP2P(Long logId, Long senderId, Long recipientId, BigDecimal amount, String reference,
                             String senderWalletRef, String recipientWalletRef,
                             String senderName, String recipientName, String description,
                             LocalDateTime createdAt) {
-        String debitLogRef()  { return "WP2P-RB-DB-" + reference; }
+        static final String LOG_PREFIX = "WP2P-RB-DB-";
+
+        String debitLogRef()  { return LOG_PREFIX + reference; }
+    }
+
+    /**
+     * The bank's answer came late: finish a transfer to a friend that was left open, and tell the
+     * sender, who last saw "processing". Does nothing when it was finished in the meantime.
+     */
+    @Transactional
+    public void settleLateWalletP2P(Long logId, boolean paid, String providerReference, String reason) {
+        TransactionLog debit = transactionLogRepository.findByIdForUpdate(logId).orElseThrow();
+        if (debit.getStatus() != TransactionStatus.PENDING) {
+            return;
+        }
+        PendingWalletP2P p = new PendingWalletP2P(debit.getId(), debit.getUserId(), debit.getCounterpartyUserId(),
+                debit.getAmount().abs(), debit.getReference().substring(PendingWalletP2P.LOG_PREFIX.length()),
+                null, null,
+                resolveDisplayNameByUserId(debit.getUserId()), resolveDisplayNameByUserId(debit.getCounterpartyUserId()),
+                debit.getDescription(), debit.getCreatedAt());
+        if (paid) {
+            completeWalletP2P(p, providerReference);
+        } else {
+            failWalletP2P(p, reason);
+        }
+        notificationService.sendNotification(
+                p.senderId().toString(),
+                String.format(paid
+                        ? "Your transfer of ₦%,.2f to %s was successful."
+                        : "Your transfer of ₦%,.2f to %s didn't go through. The money is back in your wallet.",
+                        p.amount(), p.recipientName()),
+                NotificationType.WITHDRAWAL,
+                null, null, "VIEW_WALLET", "/wallet");
     }
 
     /** Step 1. Returns null when the transfer needed no bank call and is already complete. */
@@ -731,6 +801,8 @@ public class WalletService {
         }
 
         User sender = userService.findByEmail(senderEmail);
+        TransferOnceService.Claim claim = transferOnce.claim(sender.getId(), new TransferOnceService.Intent(
+                "WALLET_TO_FRIEND", null, amount, request.getRecipientIdentity()));
 
         if (!userService.verifyTransactionPin(sender, request.getTransactionPin())) {
             throw new IllegalArgumentException("Invalid transaction PIN");
@@ -768,34 +840,34 @@ public class WalletService {
 
         if (isRubiesBacked(sender, recipient)) {
             Wallet recipientWallet = getWalletByUserId(recipient.getId());
-            PendingWalletP2P pending = new PendingWalletP2P(
-                    sender.getId(), recipient.getId(), amount,
-                    sender.getId() + "-" + System.currentTimeMillis(),
-                    senderWallet.getProviderWalletRef(), recipientWallet.getProviderWalletRef(),
-                    senderName, recipientName, description, now);
+            String reference = sender.getId() + "-" + System.currentTimeMillis();
 
             // Visible to the sender straight away; settled in step 3.
-            transactionLogRepository.save(TransactionLog.builder()
+            TransactionLog debit = transactionLogRepository.save(TransactionLog.builder()
                     .userId(sender.getId())
                     .counterpartyUserId(recipient.getId())
                     .amount(amount.negate())
                     .fee(BigDecimal.ZERO)
                     .transactionType(TransactionType.WALLET_TO_USER)
                     .status(TransactionStatus.PENDING)
-                    .reference(pending.debitLogRef())
+                    .reference(PendingWalletP2P.LOG_PREFIX + reference)
                     .providerName(com.moniewise.moniewise_backend.psp.rubies.RubiesGateway.PROVIDER_NAME)
                     .description(description)
                     .createdAt(now)
                     .build());
+            transferOnce.link(claim, debit.getId());
             monnieCacheInvalidationService.evictUserAfterCommit(sender.getId());
-            return pending;
+            return new PendingWalletP2P(
+                    debit.getId(), sender.getId(), recipient.getId(), amount, reference,
+                    senderWallet.getProviderWalletRef(), recipientWallet.getProviderWalletRef(),
+                    senderName, recipientName, description, now);
         }
 
         // Internal wallets: no bank involved, finish here in the same short transaction.
         fundWallet(recipient.getId(), amount, null, true);
         String baseRef = recipient.getId() + "-" + System.currentTimeMillis();
 
-        transactionLogRepository.save(TransactionLog.builder()
+        TransactionLog sent = transactionLogRepository.save(TransactionLog.builder()
                 .userId(sender.getId())
                 .counterpartyUserId(recipient.getId())
                 .amount(amount.negate())
@@ -806,6 +878,7 @@ public class WalletService {
                 .description(description)
                 .createdAt(now)
                 .build());
+        transferOnce.link(claim, sent.getId());
 
         transactionLogRepository.save(TransactionLog.builder()
                 .userId(recipient.getId())
@@ -835,7 +908,7 @@ public class WalletService {
 
     /** Step 3, bank accepted: settle the sender's log and add the recipient's. */
     void completeWalletP2P(PendingWalletP2P p, String providerReference) {
-        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.debitLogRef())
+        TransactionLog debit = transactionLogRepository.findByIdForUpdate(p.logId())
                 .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.debitLogRef()));
         if (debit.getStatus() != TransactionStatus.PENDING) {
             return; // already settled
@@ -869,9 +942,10 @@ public class WalletService {
     }
 
     /** Step 3, bank refused: give the money back and mark the log FAILED. */
-    void failWalletP2P(PendingWalletP2P p, RuntimeException cause) {
-        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.debitLogRef()).orElse(null);
-        if (debit != null && debit.getStatus() != TransactionStatus.PENDING) {
+    void failWalletP2P(PendingWalletP2P p, String reason) {
+        TransactionLog debit = transactionLogRepository.findByIdForUpdate(p.logId())
+                .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.debitLogRef()));
+        if (debit.getStatus() != TransactionStatus.PENDING) {
             return; // already settled; never refund twice
         }
         Wallet wallet = walletRepository.findByUserIdForUpdate(p.senderId())
@@ -879,14 +953,12 @@ public class WalletService {
         wallet.setBalance(wallet.getBalance().add(p.amount()));
         walletRepository.save(wallet);
 
-        if (debit != null) {
-            debit.setStatus(TransactionStatus.FAILED);
-            debit.setDescription(p.description() + " | Failed, refunded");
-            transactionLogRepository.save(debit);
-        }
+        debit.setStatus(TransactionStatus.FAILED);
+        debit.setDescription(p.description() + " | Failed, refunded");
+        transactionLogRepository.save(debit);
         monnieCacheInvalidationService.evictUserAfterCommit(p.senderId());
-        logger.warn("[Wallet-P2P] Bank refused ₦{} from user {}; refunded. cause={}",
-                p.amount(), p.senderId(), cause.getMessage());
+        logger.warn("[Wallet-P2P] Not paid, ₦{} refunded to user {}. reason={}",
+                p.amount(), p.senderId(), reason);
     }
 
     private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
@@ -1471,12 +1543,55 @@ public class WalletService {
         return saved;
     }
 
-    public Withdrawal processWithdrawal(Long userId, WithdrawalRequest request) {
-        return processWithdrawal(userId, request, null, null);
+    /**
+     * A pot, other than the wallet, that pays for a bank transfer. The money passes through the wallet
+     * in the very step that takes it out for the bank, so nothing else can spend it on the way.
+     */
+    public interface MoneySource {
+        Long id();
+
+        /** Throws when the pot cannot pay. Called before the bank is asked anything. */
+        void check();
+
+        /** Moves the money into the wallet. Runs in the transaction that takes it out for the bank. */
+        void moveToWallet();
+
+        /** Locks the pot. Always before the wallet, so two transfers never wait on each other. */
+        void lock();
+
+        /** Moves the refunded money from the wallet back into the pot. Same transaction as the refund. */
+        void takeBack();
     }
 
+    @Transactional(propagation = Propagation.NEVER)
+    public Withdrawal processWithdrawal(Long userId, WithdrawalRequest request) {
+        return processWithdrawal(userId, request, null, null, null);
+    }
+
+    /**
+     * Wallet to a bank account. No database connection is held while the bank answers:
+     *   0. no transaction: PIN, limits, and the bank's check of the account name;
+     *   1. short transaction: take the money and write it down;
+     *   2. the transfer request to the bank, outside any transaction;
+     *   3. short transaction: accepted, or refused and refunded.
+     * When the bank's answer is lost the money stays taken and the withdrawal stays PROCESSING:
+     * {@link ProcessingTransferRecoveryScheduler} asks the bank what happened and finishes it.
+     *
+     * <p>A caller must not bring its own transaction. If that one failed at the end, step 1 would be
+     * undone after the bank had already paid.
+     */
+    @Transactional(propagation = Propagation.NEVER)
     public Withdrawal processWithdrawal(Long userId, WithdrawalRequest request,
-                                         BigDecimal overrideMarkupFee, BigDecimal overrideNipFee) {
+                                         BigDecimal overrideMarkupFee, BigDecimal overrideNipFee,
+                                         MoneySource source) {
+        TransferOnceService.Intent intent = new TransferOnceService.Intent(
+                source == null ? "WALLET_TO_BANK" : "SAVINGS_TO_BANK", source == null ? null : source.id(),
+                request.getAmount(), request.getBankCode() + "|" + request.getAccountNumber());
+        transferOnce.refuseRepeat(userId, intent);
+        if (source != null) {
+            source.check();
+        }
+
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new IllegalArgumentException("User not found"));
 
@@ -1611,34 +1726,32 @@ public class WalletService {
         // deduct totalDebit from wallet without modification. On transfer failure
         // markWithdrawalFailed() credits totalDebit back — the reserve portion
         // stays in the wallet, which is correct (user's money either way).
+        BigDecimal cover = BigDecimal.ZERO;
         try {
-            feeReserveService.coverFeesFromReserve(userId, totalFees);
+            cover = feeReserveService.coverFeesFromReserve(userId, totalFees);
         } catch (Exception e) {
             logger.warn("[FeeReserve] Reserve fee cover failed for user {} — fees from wallet only", userId, e);
         }
-        // Re-read wallet after potential reserve top-up
-        wallet = walletRepository.findByUserId(userId)
-                .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
-
-        if (wallet.getBalance().compareTo(totalDebit) < 0) {
-            if (nipFee.compareTo(BigDecimal.ZERO) > 0) {
-                BigDecimal totalFee = nipFee.add(transferFee);
-                throw new IllegalArgumentException(insufficientWithdrawalBalanceMessage(
-                        totalDebit,
-                        totalFee,
-                        wallet.getBalance()));
-            }
-            throw new IllegalArgumentException(insufficientWithdrawalBalanceMessage(
-                    totalDebit,
-                    transferFee,
-                    wallet.getBalance()));
-        }
+        final BigDecimal coveredFromReserve = cover;
 
         String narration = buildWithdrawalNarration(destBankName, request);
-        Withdrawal withdrawal = createWithdrawalRecord(
-                user, wallet, request, narration, transferFee, totalDebit,
-                destBankCode, destBankName, destAccountNumber, destAccountName);
-        self.reserveWithdrawalForProvider(withdrawal.getId());
+        Withdrawal withdrawal;
+        try {
+            withdrawal = tx().execute(status -> {
+                TransferOnceService.Claim claim = transferOnce.claim(userId, intent);
+                if (source != null) {
+                    source.moveToWallet();
+                }
+                Withdrawal created = createWithdrawalRecord(
+                        user, wallet, request, narration, transferFee, totalDebit,
+                        destBankCode, destBankName, destAccountNumber, destAccountName);
+                transferOnce.link(claim, takeMoneyFor(created).getId());
+                return created;
+            });
+        } catch (RuntimeException nothingTaken) {
+            returnCover(userId, coveredFromReserve);
+            throw nothingTaken;
+        }
 
         String providerReference;
         try {
@@ -1663,8 +1776,20 @@ public class WalletService {
                         narration
                 );
             }
+        } catch (TransferOutcomeUnknownException unknown) {
+            logger.error("[Withdrawal] The bank's answer was lost, the money stays held: ref={} cause={}",
+                    withdrawal.getClientReference(), unknown.getMessage());
+            return leaveProcessing(withdrawal);
         } catch (RuntimeException e) {
-            self.markWithdrawalFailed(withdrawal.getId(), e.getMessage());
+            tx().executeWithoutResult(status -> {
+                if (source != null) {
+                    source.lock();
+                }
+                if (refundWithdrawal(withdrawal.getId(), e.getMessage()) && source != null) {
+                    source.takeBack();
+                    feeReserveService.returnCoveredFees(userId, coveredFromReserve);
+                }
+            });
             // Sanitise provider-level errors before they bubble to the user.
             // "Insufficient float" means OUR merchant float is low — not the user's fault.
             // "Insufficient balance" (without our balance-check prefix) is a Rubies internal
@@ -1681,10 +1806,49 @@ public class WalletService {
 
         // NOTE: the markup fee is NOT transferred to the revenue wallet here.
         // It moves only after the SUCCESS webhook confirms the transfer landed —
-        // see processRubiesWithdrawalConfirmation(). Doing it here would mean the
+        // see confirmWithdrawalPaid(). Doing it here would mean the
         // revenue wallet gets the fee even when Rubies later rejects the transfer.
 
-        return self.finalizeAcceptedWithdrawal(withdrawal.getId(), providerReference);
+        Withdrawal accepted;
+        try {
+            accepted = self.finalizeAcceptedWithdrawal(withdrawal.getId(), providerReference);
+        } catch (RuntimeException ours) {
+            // The bank has it, so this is our problem and never a refund. The follow-up finishes it.
+            logger.error("[Withdrawal] Sent, but the result was not saved: ref={} sessionId={}",
+                    withdrawal.getClientReference(), providerReference, ours);
+            return leaveProcessing(withdrawal);
+        }
+        if (RubiesGateway.PROVIDER_NAME.equalsIgnoreCase(wallet.getProviderName())) {
+            transferFollowUps.scheduleImmediateRecovery(accepted.getClientReference(), providerReference);
+        }
+        return accepted;
+    }
+
+    /** The money may have left: show "processing", never refund here, and go and find out. */
+    private Withdrawal leaveProcessing(Withdrawal withdrawal) {
+        try {
+            tx().executeWithoutResult(status -> withdrawalRepository.findByIdForUpdate(withdrawal.getId())
+                    .filter(w -> w.getStatus() == WithdrawalStatus.INITIATED)
+                    .ifPresent(w -> {
+                        w.setStatus(WithdrawalStatus.PROCESSING);
+                        withdrawalRepository.save(w);
+                    }));
+        } catch (RuntimeException e) {
+            logger.error("[Withdrawal] Could not mark {} as processing; it is followed up anyway",
+                    withdrawal.getClientReference(), e);
+        }
+        transferFollowUps.scheduleImmediateRecovery(withdrawal.getClientReference(), null);
+        withdrawal.setStatus(WithdrawalStatus.PROCESSING);
+        return withdrawal;
+    }
+
+    /** The withdrawal never started, so the fee money goes back to where it came from. */
+    private void returnCover(Long userId, BigDecimal covered) {
+        try {
+            feeReserveService.returnCoveredFees(userId, covered);
+        } catch (RuntimeException e) {
+            logger.warn("[FeeReserve] ₦{} stays in the wallet of user {} instead of the reserve", covered, userId, e);
+        }
     }
 
     /**
@@ -1959,8 +2123,11 @@ public class WalletService {
 
     @Transactional
     public Withdrawal finalizeAcceptedWithdrawal(Long withdrawalId, String providerReference) {
-        Withdrawal withdrawal = withdrawalRepository.findById(withdrawalId)
+        Withdrawal withdrawal = withdrawalRepository.findByIdForUpdate(withdrawalId)
                 .orElseThrow(() -> new IllegalArgumentException("Withdrawal not found"));
+        if (!isOpen(withdrawal)) {
+            return withdrawal; // the bank's final answer arrived before we saved this one
+        }
 
         withdrawal.setProviderReference(providerReference);
         withdrawal.setStatus(WithdrawalStatus.PROCESSING);
@@ -1979,66 +2146,82 @@ public class WalletService {
         return withdrawalRepository.save(withdrawal);
     }
 
+    /** The bank did not pay: give everything back, once. Does nothing when the withdrawal is already finished. */
     @Transactional
     public void markWithdrawalFailed(Long withdrawalId, String reason) {
-        withdrawalRepository.findById(withdrawalId).ifPresent(withdrawal -> {
-            if (withdrawal.getStatus() == WithdrawalStatus.FAILED || withdrawal.getStatus() == WithdrawalStatus.REVERSED) {
-                return;
-            }
-
-            Wallet wallet = walletRepository.findByUserIdForUpdate(withdrawal.getUserId())
-                    .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
-
-            wallet.setBalance(wallet.getBalance().add(withdrawal.getTotalDebit()));
-            wallet.setUpdatedAt(LocalDateTime.now());
-            walletRepository.save(wallet);
-            monnieCacheInvalidationService.evictUserAfterCommit(withdrawal.getUserId());
-
-            transactionLogRepository.findByReference(withdrawal.getClientReference()).ifPresent(logEntry -> {
-                logEntry.setStatus(TransactionStatus.REVERSED);
-                logEntry.setDescription(withdrawal.getNarration() + " | Failed: " + reason + " | Amount and withdrawal fee reversed.");
-                transactionLogRepository.save(logEntry);
-            });
-
-            transactionLogRepository.findByReference(buildWithdrawalFeeReference(withdrawal)).ifPresent(logEntry -> {
-                logEntry.setStatus(TransactionStatus.REVERSED);
-                logEntry.setDescription("Withdrawal fee reversed for " + withdrawal.getClientReference());
-                transactionLogRepository.save(logEntry);
-            });
-
-            withdrawal.setStatus(WithdrawalStatus.FAILED);
-            withdrawal.setFailureReason(reason);
-            withdrawal.setProcessedAt(LocalDateTime.now());
-            withdrawalRepository.save(withdrawal);
-
-            // Notify user — fire-and-forget so a notification failure never rolls back the reversal
-            String failMsg = String.format(
-                    "Your transfer of ₦%.2f to %s (%s) could not be completed. Your balance has been reversed.",
-                    withdrawal.getAmount(),
-                    withdrawal.getAccountName() != null ? withdrawal.getAccountName() : withdrawal.getAccountNumber(),
-                    withdrawal.getBankName() != null ? withdrawal.getBankName() : "Unknown Bank"
-            );
-            final Long userId = withdrawal.getUserId();
-            CompletableFuture.runAsync(() -> {
-                try {
-                    notificationService.sendNotification(
-                            userId.toString(),
-                            failMsg,
-                            NotificationType.WITHDRAWAL,
-                            null, null, "VIEW_WALLET", "/wallet"
-                    );
-                } catch (Exception e) {
-                    logger.error("[Wallet] Failed to send withdrawal failure notification for userId={}", userId, e);
-                }
-            });
-        });
+        refundWithdrawal(withdrawalId, reason);
     }
 
-    @Transactional
-    public void reserveWithdrawalForProvider(Long withdrawalId) {
-        Withdrawal withdrawal = withdrawalRepository.findById(withdrawalId)
-                .orElseThrow(() -> new IllegalArgumentException("Withdrawal not found"));
+    private static boolean isOpen(Withdrawal withdrawal) {
+        return withdrawal.getStatus() == WithdrawalStatus.INITIATED
+                || withdrawal.getStatus() == WithdrawalStatus.PROCESSING;
+    }
 
+    /** The bank has not told us yet what happened to our request. The money is held until we know. */
+    public static boolean isUnanswered(Withdrawal withdrawal) {
+        return withdrawal.getProviderReference() == null && withdrawal.getStatus() != WithdrawalStatus.COMPLETED;
+    }
+
+    /** Runs inside a transaction. Returns false when there was nothing to give back any more. */
+    private boolean refundWithdrawal(Long withdrawalId, String reason) {
+        Long owner = withdrawalRepository.findUserIdById(withdrawalId).orElse(null);
+        if (owner == null) {
+            return false;
+        }
+        // Both locked before the status is read, so two refusals at the same moment refund once.
+        Wallet wallet = walletRepository.findByUserIdForUpdate(owner)
+                .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
+        Withdrawal withdrawal = withdrawalRepository.findByIdForUpdate(withdrawalId).orElseThrow();
+        if (!isOpen(withdrawal)) {
+            return false;
+        }
+
+        wallet.setBalance(wallet.getBalance().add(withdrawal.getTotalDebit()));
+        wallet.setUpdatedAt(LocalDateTime.now());
+        walletRepository.save(wallet);
+        monnieCacheInvalidationService.evictUserAfterCommit(owner);
+
+        transactionLogRepository.findByReference(withdrawal.getClientReference()).ifPresent(logEntry -> {
+            logEntry.setStatus(TransactionStatus.REVERSED);
+            logEntry.setDescription(withdrawal.getNarration() + " | Failed: " + reason + " | Amount and withdrawal fee reversed.");
+            transactionLogRepository.save(logEntry);
+        });
+
+        transactionLogRepository.findByReference(buildWithdrawalFeeReference(withdrawal)).ifPresent(logEntry -> {
+            logEntry.setStatus(TransactionStatus.REVERSED);
+            logEntry.setDescription("Withdrawal fee reversed for " + withdrawal.getClientReference());
+            transactionLogRepository.save(logEntry);
+        });
+
+        withdrawal.setStatus(WithdrawalStatus.FAILED);
+        withdrawal.setFailureReason(reason);
+        withdrawal.setProcessedAt(LocalDateTime.now());
+        withdrawalRepository.save(withdrawal);
+
+        // Notify user — fire-and-forget so a notification failure never rolls back the reversal
+        String failMsg = String.format(
+                "Your transfer of ₦%.2f to %s (%s) could not be completed. Your balance has been reversed.",
+                withdrawal.getAmount(),
+                withdrawal.getAccountName() != null ? withdrawal.getAccountName() : withdrawal.getAccountNumber(),
+                withdrawal.getBankName() != null ? withdrawal.getBankName() : "Unknown Bank"
+        );
+        CompletableFuture.runAsync(() -> {
+            try {
+                notificationService.sendNotification(
+                        owner.toString(),
+                        failMsg,
+                        NotificationType.WITHDRAWAL,
+                        null, null, "VIEW_WALLET", "/wallet"
+                );
+            } catch (Exception e) {
+                logger.error("[Wallet] Failed to send withdrawal failure notification for userId={}", owner, e);
+            }
+        });
+        return true;
+    }
+
+    /** Takes the money out of the wallet and writes it down. Runs inside the caller's transaction. */
+    private TransactionLog takeMoneyFor(Withdrawal withdrawal) {
         Wallet wallet = walletRepository.findByUserIdForUpdate(withdrawal.getUserId())
                 .orElseThrow(() -> new IllegalArgumentException("Wallet not found"));
 
@@ -2057,31 +2240,27 @@ public class WalletService {
         walletRepository.save(wallet);
         monnieCacheInvalidationService.evictUserAfterCommit(withdrawal.getUserId());
 
-        if (transactionLogRepository.findByReference(withdrawal.getClientReference()).isEmpty()) {
-            BigDecimal stampDuty = RubiesGateway.PROVIDER_NAME.equalsIgnoreCase(wallet.getProviderName())
-                    ? markupCalculatorService.calculateStampDuty(withdrawal.getAmount())
-                    : BigDecimal.ZERO;
-            TransactionLog logEntry = TransactionLog.builder()
-                    .userId(withdrawal.getUserId())
-                    .externalAccountId(null)
-                    .externalBankName(withdrawal.getBankName())
-                    .externalAccountNumber(withdrawal.getAccountNumber())
-                    .externalAccountName(withdrawal.getAccountName())
-                    .amount(withdrawal.getAmount())
-                    .fee(fee)
-                    .stampDuty(stampDuty)
-                    .reference(withdrawal.getClientReference())
-                    .status(TransactionStatus.PROCESSING)
-                    .transactionType(TransactionType.WALLET_WITHDRAWAL)
-                    .providerName(wallet.getProviderName())
-                    .description(withdrawal.getNarration() + " | Recipient receives ₦" + formatMoney(withdrawal.getRecipientReceives()))
-                    .createdAt(LocalDateTime.now())
-                    .build();
-            transactionLogRepository.save(logEntry);
-        }
+        BigDecimal stampDuty = RubiesGateway.PROVIDER_NAME.equalsIgnoreCase(wallet.getProviderName())
+                ? markupCalculatorService.calculateStampDuty(withdrawal.getAmount())
+                : BigDecimal.ZERO;
+        TransactionLog debit = transactionLogRepository.save(TransactionLog.builder()
+                .userId(withdrawal.getUserId())
+                .externalAccountId(null)
+                .externalBankName(withdrawal.getBankName())
+                .externalAccountNumber(withdrawal.getAccountNumber())
+                .externalAccountName(withdrawal.getAccountName())
+                .amount(withdrawal.getAmount())
+                .fee(fee)
+                .stampDuty(stampDuty)
+                .reference(withdrawal.getClientReference())
+                .status(TransactionStatus.PROCESSING)
+                .transactionType(TransactionType.WALLET_WITHDRAWAL)
+                .providerName(wallet.getProviderName())
+                .description(withdrawal.getNarration() + " | Recipient receives ₦" + formatMoney(withdrawal.getRecipientReceives()))
+                .createdAt(LocalDateTime.now())
+                .build());
 
-        String feeReference = buildWithdrawalFeeReference(withdrawal);
-        if (fee.compareTo(BigDecimal.ZERO) > 0 && transactionLogRepository.findByReference(feeReference).isEmpty()) {
+        if (fee.compareTo(BigDecimal.ZERO) > 0) {
             TransactionLog feeLogEntry = TransactionLog.builder()
                     .userId(withdrawal.getUserId())
                     .externalAccountId(null)
@@ -2090,7 +2269,7 @@ public class WalletService {
                     .externalAccountName(withdrawal.getAccountName())
                     .amount(fee)
                     .fee(BigDecimal.ZERO)
-                    .reference(feeReference)
+                    .reference(buildWithdrawalFeeReference(withdrawal))
                     .status(TransactionStatus.PROCESSING)
                     .transactionType(TransactionType.WALLET_WITHDRAWAL_FEE)
                     .description("Withdrawal fee recovery for " + withdrawal.getClientReference())
@@ -2098,6 +2277,7 @@ public class WalletService {
                     .build();
             transactionLogRepository.save(feeLogEntry);
         }
+        return debit;
     }
 
     private Withdrawal createWithdrawalRecord(User user,
@@ -2333,8 +2513,9 @@ public class WalletService {
             // ── Idempotency guard ─────────────────────────────────────────────────
             // Check the current DB state at the time this async task actually runs.
             // If a previous attempt already landed (COMPLETED), there is nothing to do.
-            // If a previous attempt FAILED or is stuck PENDING, reuse the existing row
-            // instead of inserting a new one (which would hit the unique reference constraint).
+            // If a previous attempt FAILED or is stuck PENDING, the bank may still have moved
+            // the money without us hearing about it, so ask first. Only when it did not is the
+            // existing row reused (a new one would hit the unique reference constraint).
             TransactionLog feeLog;
             try {
                 TransactionLog existing = transactionLogRepository.findByReference(revRef).orElse(null);
@@ -2344,7 +2525,20 @@ public class WalletService {
                     return;
                 }
                 if (existing != null) {
-                    // FAILED or stuck PENDING — reset for retry rather than creating a duplicate
+                    ProcessingTransferRecoveryScheduler.Finding found = wasNeverSent(existing)
+                            ? ProcessingTransferRecoveryScheduler.Finding.notPaid("never sent")
+                            : transferFollowUps.whatHappened(existing);
+                    if (found.verdict() == ProcessingTransferRecoveryScheduler.Verdict.PAID) {
+                        logger.info("[Rubies-Fee] The bank had already moved this one. ref={}", revRef);
+                        bookCollectedFee(revRef, revUserId, originalRef, feeAmount, txnType, label, vasCost, vasMargin);
+                        return;
+                    }
+                    if (found.verdict() == ProcessingTransferRecoveryScheduler.Verdict.WAIT) {
+                        logger.warn("[Rubies-Fee] Not sent again, the bank may have moved it already. ref={} reason={}",
+                                revRef, found.reason());
+                        return;
+                    }
+                    // Not moved — reset for retry rather than creating a duplicate
                     existing.setStatus(TransactionStatus.PENDING);
                     existing.setDescription(label + " ₦" + feeAmount + " retry for " + originalRef);
                     existing.setCreatedAt(LocalDateTime.now());
@@ -2403,70 +2597,96 @@ public class WalletService {
                         revRef,
                         label + " for " + originalRef
                 );
-
-                // ── 3. Update log to COMPLETED ────────────────────────────────────
-                transactionLogRepository.findByReference(revRef).ifPresent(log -> {
-                    log.setStatus(TransactionStatus.COMPLETED);
-                    transactionLogRepository.save(log);
-                });
-
-                // ── 4. Book the money that actually arrived ──────────────────────
-                // Airtime/data: the full selling amount is now in the Rubies
-                // account. Cost becomes a PayeeLord payable. Only the margin
-                // is added to the revenue wallet. Fee collections still credit
-                // the revenue wallet with the whole fee.
-                if (txnType == TransactionType.VAS_PAYMENT_COLLECTION) {
-                    bookVasSplitAfterCollection(txnType, revUserId, originalRef, feeAmount, vasCost, vasMargin);
-                } else {
-                    try {
-                        // Guard: skip if a RevenueLog for this reference already exists
-                        // (covers historical transactions credited under the old optimistic path).
-                        if (revenueLogRepository.existsByDescriptionContaining(originalRef)) {
-                            logger.info("[Rubies-Fee] Revenue already credited for ref={} — skipping duplicate", revRef);
-                        } else {
-                            tx().executeWithoutResult(status -> walletRepository.findRevenueWalletForUpdate().ifPresent(revenueWallet -> {
-                                revenueWallet.setBalance(revenueWallet.getBalance().add(feeAmount));
-                                revenueWallet.setUpdatedAt(LocalDateTime.now());
-                                walletRepository.save(revenueWallet);
-
-                                String revenueType = txnType == TransactionType.BUDGET_FEE_COLLECTION
-                                        ? "budget_creation_fee"
-                                        : originalRef.startsWith("EXT-") || originalRef.startsWith("AUTO-EXT-")
-                                                ? "envelope_external_transfer_fee"
-                                                : "transfer_markup_fee";
-
-                                RevenueLog revenueLog = new RevenueLog();
-                                revenueLog.setUserId(revUserId);
-                                revenueLog.setType(revenueType);
-                                revenueLog.setAmount(feeAmount);
-                                revenueLog.setDescription(label + " for " + originalRef + " — user " + revUserId);
-                                revenueLog.setCreatedAt(LocalDateTime.now());
-                                revenueLogRepository.save(revenueLog);
-
-                                logger.info("[Rubies-Fee] ₦{} {} credited to revenue wallet after successful collection. ref={}",
-                                        feeAmount, label.toLowerCase(Locale.ROOT), revRef);
-                            }));
-                        }
-                    } catch (Exception revEx) {
-                        logger.error("[Rubies-Fee] Fee collected but revenue credit failed for ref={}: {}",
-                                revRef, revEx.getMessage());
-                    }
-                }
-
-                logger.info("[Rubies-Fee] ₦{} {} transferred to revenue wallet. ref={}",
-                        feeAmount, label.toLowerCase(Locale.ROOT), revRef);
-
+            } catch (TransferOutcomeUnknownException unknown) {
+                // It may have moved, so the log stays PENDING. The next attempt asks the bank first.
+                logger.error("[Rubies-Fee] The bank's answer was lost for ₦{} ref={}: {}",
+                        feeAmount, revRef, unknown.getMessage());
+                return;
             } catch (Exception e) {
-                // ── 4. Update log to FAILED ───────────────────────────────────────
+                // ── Update log to FAILED ──────────────────────────────────────────
                 transactionLogRepository.findByReference(revRef).ifPresent(log -> {
                     log.setStatus(TransactionStatus.FAILED);
-                    log.setDescription(log.getDescription() + " | FAILED: " + e.getMessage());
+                    log.setDescription(log.getDescription() + FEE_NOT_SENT + e.getMessage());
                     transactionLogRepository.save(log);
                 });
                 logger.error("[Rubies-Fee] Failed to transfer ₦{} markup fee for ref={}: {}",
                         feeAmount, revRef, e.getMessage());
+                return;
             }
+            bookCollectedFee(revRef, revUserId, originalRef, feeAmount, txnType, label, vasCost, vasMargin);
         });
+    }
+
+    /** Only written when the bank plainly refused or never got the request, so sending again is safe. */
+    private static final String FEE_NOT_SENT = " | NOT SENT: ";
+
+    /** False also for older failures: they were written down the same way when the bank's answer was lost. */
+    private static boolean wasNeverSent(TransactionLog feeLog) {
+        String text = Objects.toString(feeLog.getDescription(), "");
+        return feeLog.getStatus() == TransactionStatus.FAILED
+                && (text.contains(FEE_NOT_SENT) || text.contains(" collection SKIPPED "));
+    }
+
+    /** The money is in our Rubies account: complete the log and book the revenue. */
+    private void bookCollectedFee(String revRef, Long revUserId, String originalRef, BigDecimal feeAmount,
+                                  TransactionType txnType, String label, BigDecimal vasCost, BigDecimal vasMargin) {
+        try {
+            // ── 3. Update log to COMPLETED ────────────────────────────────────
+            transactionLogRepository.findByReference(revRef).ifPresent(log -> {
+                log.setStatus(TransactionStatus.COMPLETED);
+                transactionLogRepository.save(log);
+            });
+        } catch (Exception e) {
+            // The money moved, so this is never "failed". The next attempt asks the bank and finishes it.
+            logger.error("[Rubies-Fee] Collected, but the log was not completed for ref={}: {}", revRef, e.getMessage());
+            return;
+        }
+
+        // ── 4. Book the money that actually arrived ──────────────────────
+        // Airtime/data: the full selling amount is now in the Rubies
+        // account. Cost becomes a PayeeLord payable. Only the margin
+        // is added to the revenue wallet. Fee collections still credit
+        // the revenue wallet with the whole fee.
+        if (txnType == TransactionType.VAS_PAYMENT_COLLECTION) {
+            bookVasSplitAfterCollection(txnType, revUserId, originalRef, feeAmount, vasCost, vasMargin);
+        } else {
+            try {
+                // Guard: skip if a RevenueLog for this reference already exists
+                // (covers historical transactions credited under the old optimistic path).
+                if (revenueLogRepository.existsByDescriptionContaining(originalRef)) {
+                    logger.info("[Rubies-Fee] Revenue already credited for ref={} — skipping duplicate", revRef);
+                } else {
+                    tx().executeWithoutResult(status -> walletRepository.findRevenueWalletForUpdate().ifPresent(revenueWallet -> {
+                        revenueWallet.setBalance(revenueWallet.getBalance().add(feeAmount));
+                        revenueWallet.setUpdatedAt(LocalDateTime.now());
+                        walletRepository.save(revenueWallet);
+
+                        String revenueType = txnType == TransactionType.BUDGET_FEE_COLLECTION
+                                ? "budget_creation_fee"
+                                : originalRef.startsWith("EXT-") || originalRef.startsWith("AUTO-EXT-")
+                                        ? "envelope_external_transfer_fee"
+                                        : "transfer_markup_fee";
+
+                        RevenueLog revenueLog = new RevenueLog();
+                        revenueLog.setUserId(revUserId);
+                        revenueLog.setType(revenueType);
+                        revenueLog.setAmount(feeAmount);
+                        revenueLog.setDescription(label + " for " + originalRef + " — user " + revUserId);
+                        revenueLog.setCreatedAt(LocalDateTime.now());
+                        revenueLogRepository.save(revenueLog);
+
+                        logger.info("[Rubies-Fee] ₦{} {} credited to revenue wallet after successful collection. ref={}",
+                                feeAmount, label.toLowerCase(Locale.ROOT), revRef);
+                    }));
+                }
+            } catch (Exception revEx) {
+                logger.error("[Rubies-Fee] Fee collected but revenue credit failed for ref={}: {}",
+                        revRef, revEx.getMessage());
+            }
+        }
+
+        logger.info("[Rubies-Fee] ₦{} {} transferred to revenue wallet. ref={}",
+                feeAmount, label.toLowerCase(Locale.ROOT), revRef);
     }
 
     /**
@@ -2874,67 +3094,7 @@ public class WalletService {
             }
 
             if (isSuccess) {
-                withdrawal.setStatus(WithdrawalStatus.COMPLETED);
-                withdrawal.setCompletedAt(LocalDateTime.now());
-                withdrawalRepository.save(withdrawal);
-
-                // Mark transaction logs as completed
-                transactionLogRepository.findByReference(withdrawal.getClientReference()).ifPresent(log -> {
-                    log.setStatus(TransactionStatus.COMPLETED);
-                    log.setDescription(log.getDescription() + " | Confirmed by Rubies");
-                    transactionLogRepository.save(log);
-                });
-                transactionLogRepository.findByReference(buildWithdrawalFeeReference(withdrawal)).ifPresent(log -> {
-                    log.setStatus(TransactionStatus.COMPLETED);
-                    log.setDescription(log.getDescription() + " | Confirmed by Rubies");
-                    transactionLogRepository.save(log);
-                });
-
-                // ── Credit markup fee to revenue wallet ───────────────────────
-                // The fee was already deducted from the user at reservation time.
-                // Now that the transfer is confirmed, move it to the revenue wallet.
-                BigDecimal markupFee = withdrawal.getFeeAmount() != null
-                        ? withdrawal.getFeeAmount() : BigDecimal.ZERO;
-
-                if (markupFee.compareTo(BigDecimal.ZERO) > 0) {
-                    // Revenue credit is deferred: only credited when the Rubies P2P fee
-                    // collection actually succeeds (inside collectRubiesToRevenueAsync).
-                    // This prevents the ledger from claiming money that was never collected.
-
-                    // Fire-and-forget: actually move the markup fee from the user's
-                    //    Rubies wallet into Moniewise's own Rubies revenue wallet.
-                    //    Done HERE (on confirmed success) — NOT at initiation time —
-                    //    so we never collect a fee for a transfer that Rubies rejected.
-                    walletRepository.findByUserId(withdrawal.getUserId()).ifPresent(userWallet -> {
-                        if (userWallet.getProviderWalletRef() != null) {
-                            User transferUser = userRepository.findById(withdrawal.getUserId()).orElse(null);
-                            String fromName = transferUser != null
-                                    ? resolveDisplayName(transferUser) : "Moniewise User";
-                            collectRubiesMarkupFeeAsync(
-                                    markupFee,
-                                    userWallet.getProviderWalletRef(),
-                                    fromName,
-                                    withdrawal.getClientReference(),
-                                    withdrawal.getUserId()
-                            );
-                        }
-                    });
-                }
-
-                // Push notification
-                final String msg = String.format("Your transfer of ₦%.2f to %s (%s) was successful.",
-                        withdrawal.getAmount(), withdrawal.getAccountName(), withdrawal.getBankName());
-                CompletableFuture.runAsync(() -> {
-                    try {
-                        notificationService.sendNotification(
-                                withdrawal.getUserId().toString(), msg,
-                                NotificationType.WITHDRAWAL, null, null, "VIEW_WALLET", "/wallet"
-                        );
-                    } catch (Exception e) {
-                        logger.error("[RUBIES-WEBHOOK] Failed to send transfer success notification", e);
-                    }
-                });
-
+                confirmWithdrawalPaid(withdrawal.getId(), null);
                 logger.info("[RUBIES-WEBHOOK] Withdrawal {} marked COMPLETED", reference);
 
             } else {
@@ -2951,6 +3111,127 @@ public class WalletService {
             logger.error("[RUBIES-WEBHOOK] Withdrawal confirmation processing crashed", e);
             throw new RuntimeException("Rubies withdrawal webhook processing failed", e);
         }
+    }
+
+    /**
+     * Rubies confirmed that a withdrawal was paid, by message or because we asked. Finishes it once:
+     * a second confirmation, or one for a withdrawal that was refunded, changes nothing.
+     *
+     * @param providerReference the bank's own reference when the withdrawal does not have it yet, or null
+     */
+    @Transactional
+    public void confirmWithdrawalPaid(Long withdrawalId, String providerReference) {
+        Withdrawal withdrawal = withdrawalRepository.findByIdForUpdate(withdrawalId)
+                .orElseThrow(() -> new IllegalArgumentException("Withdrawal not found"));
+        if (!isOpen(withdrawal)) {
+            return;
+        }
+        boolean newReference = withdrawal.getProviderReference() == null && isPresent(providerReference);
+        if (newReference) {
+            withdrawal.setProviderReference(providerReference);
+        }
+        withdrawal.setStatus(WithdrawalStatus.COMPLETED);
+        withdrawal.setCompletedAt(LocalDateTime.now());
+        withdrawalRepository.save(withdrawal);
+
+        // Mark transaction logs as completed
+        for (String logReference : List.of(withdrawal.getClientReference(), buildWithdrawalFeeReference(withdrawal))) {
+            transactionLogRepository.findByReference(logReference).ifPresent(log -> {
+                if (newReference) {
+                    log.setProviderReference(providerReference);
+                }
+                log.setStatus(TransactionStatus.COMPLETED);
+                log.setDescription(log.getDescription() + " | Confirmed by Rubies");
+                transactionLogRepository.save(log);
+            });
+        }
+        monnieCacheInvalidationService.evictUserAfterCommit(withdrawal.getUserId());
+
+        // ── Credit markup fee to revenue wallet ───────────────────────
+        // The fee was already deducted from the user at reservation time.
+        // Now that the transfer is confirmed, move it to the revenue wallet.
+        BigDecimal markupFee = withdrawal.getFeeAmount() != null
+                ? withdrawal.getFeeAmount() : BigDecimal.ZERO;
+
+        if (markupFee.compareTo(BigDecimal.ZERO) > 0) {
+            // Revenue credit is deferred: only credited when the Rubies P2P fee
+            // collection actually succeeds (inside collectRubiesToRevenueAsync).
+            // This prevents the ledger from claiming money that was never collected.
+
+            // Fire-and-forget: actually move the markup fee from the user's
+            //    Rubies wallet into Moniewise's own Rubies revenue wallet.
+            //    Done HERE (on confirmed success) — NOT at initiation time —
+            //    so we never collect a fee for a transfer that Rubies rejected.
+            walletRepository.findByUserId(withdrawal.getUserId()).ifPresent(userWallet -> {
+                if (userWallet.getProviderWalletRef() != null) {
+                    User transferUser = userRepository.findById(withdrawal.getUserId()).orElse(null);
+                    String fromName = transferUser != null
+                            ? resolveDisplayName(transferUser) : "Moniewise User";
+                    collectRubiesMarkupFeeAsync(
+                            markupFee,
+                            userWallet.getProviderWalletRef(),
+                            fromName,
+                            withdrawal.getClientReference(),
+                            withdrawal.getUserId()
+                    );
+                }
+            });
+        }
+
+        // Push notification
+        final String msg = String.format("Your transfer of ₦%.2f to %s (%s) was successful.",
+                withdrawal.getAmount(), withdrawal.getAccountName(), withdrawal.getBankName());
+        CompletableFuture.runAsync(() -> {
+            try {
+                notificationService.sendNotification(
+                        withdrawal.getUserId().toString(), msg,
+                        NotificationType.WITHDRAWAL, null, null, "VIEW_WALLET", "/wallet"
+                );
+            } catch (Exception e) {
+                logger.error("[RUBIES-WEBHOOK] Failed to send transfer success notification", e);
+            }
+        });
+    }
+
+    /** Marks a transfer whose money the bank has sent back, so one returned payment settles one transfer. */
+    public static final String RETURNED_BY_BANK = " | The bank sent the money back";
+
+    /** The bank says so in the text of the payment; it has no field for it. */
+    private static boolean isReversal(String narration) {
+        String text = narration.toLowerCase(Locale.ROOT);
+        return text.contains("reversal") || text.contains("reversed");
+    }
+
+    /**
+     * The bank sent back the money of a bank transfer that is still open, or that we already refunded.
+     * Counting it as a deposit as well would give the customer the money twice.
+     *
+     * <p>Call it before the wallet is locked: a budget transfer locks its own records first.
+     *
+     * @return false when there is no such transfer, so the caller looks further
+     */
+    private boolean settleReturnedTransfer(Long userId, BigDecimal amount, String narration) {
+        TransactionLog sent = transactionLogRepository.findTransfersTheBankMayReturn(
+                        userId, amount, LocalDateTime.now().minusDays(7),
+                        org.springframework.data.domain.PageRequest.of(0, 1))
+                .stream().findFirst().orElse(null);
+        if (sent == null) {
+            return false;
+        }
+        boolean open = sent.getStatus() == TransactionStatus.PENDING || sent.getStatus() == TransactionStatus.PROCESSING;
+        if (open && sent.getSourceEnvelopeId() != null) {
+            externalTransferSettlement.settleExternalTransfer(sent.getReference(), "FAILED");
+        } else if (open) {
+            withdrawalRepository.findIdByClientReference(sent.getReference())
+                    .ifPresent(id -> refundWithdrawal(id, "Bank reversal: " + narration));
+        }
+        TransactionLog settled = transactionLogRepository.findByIdForUpdate(sent.getId()).orElseThrow();
+        settled.setDescription(com.moniewise.moniewise_backend.utils.ShortText.fit(
+                Objects.toString(settled.getDescription(), ""), 255 - RETURNED_BY_BANK.length()) + RETURNED_BY_BANK);
+        transactionLogRepository.save(settled);
+        logger.warn("[RUBIES-WEBHOOK] The bank sent back ₦{} for ref={}: {}", amount, sent.getReference(),
+                open ? "refunded now" : "it was already refunded, so nothing is added again");
+        return true;
     }
 
     /**
@@ -3028,6 +3309,10 @@ public class WalletService {
                 return;
             }
 
+            if (isReversal(narration) && settleReturnedTransfer(wallet.getUser().getId(), amount, narration)) {
+                return;
+            }
+
             // Locked before the "already processed" checks, so a repeated message is never added twice.
             wallet = walletRepository.findByUserIdForUpdate(wallet.getUser().getId()).orElse(wallet);
 
@@ -3050,8 +3335,7 @@ public class WalletService {
             // The narration typically contains "reversal". If we detect this, mark the
             // original withdrawal as REVERSED and credit the wallet — don't treat it
             // as a regular deposit.
-            String narrationLower = narration.toLowerCase();
-            if (narrationLower.contains("reversal") || narrationLower.contains("reversed")) {
+            if (isReversal(narration)) {
                 Long userId = wallet.getUser().getId();
                 Optional<Withdrawal> reversedWithdrawal =
                         withdrawalRepository.findTopByUserIdAndAmountAndStatusOrderByCompletedAtDesc(

@@ -174,6 +174,20 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(ex.getStatus()).body(body);
     }
 
+    /** The same transfer asked for twice. The app reads transferStatus; older versions show the message. */
+    @ExceptionHandler(AlreadySentException.class)
+    public ResponseEntity<Map<String, Object>> handleAlreadySent(AlreadySentException ex) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", ex.getStatus().value());
+        body.put("code", ex.getCode());
+        body.put("transferStatus", ex.getState().name());
+        body.put("reference", ex.getReference());
+        body.put("error", ex.getMessage());
+        body.put("message", ex.getMessage());
+        body.put("timestamp", LocalDateTime.now());
+        return ResponseEntity.status(ex.getStatus()).body(body);
+    }
+
     @ExceptionHandler(WalletProvisioningException.class)
     public ResponseEntity<Map<String, Object>> handleWalletProvisioning(WalletProvisioningException ex) {
         return ResponseEntity.status(ex.getStatus()).body(Map.of(

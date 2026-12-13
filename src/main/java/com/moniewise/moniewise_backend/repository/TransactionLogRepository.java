@@ -108,6 +108,62 @@ public interface TransactionLogRepository extends JpaRepository<TransactionLog, 
 
     Optional<TransactionLog> findByReference(String reference);
 
+    /** Just what happened, read straight from the database. */
+    interface Outcome {
+        TransactionStatus getStatus();
+        String getReference();
+    }
+
+    @Query("SELECT t.status AS status, t.reference AS reference FROM TransactionLog t WHERE t.id = :id")
+    Optional<Outcome> findOutcomeById(@Param("id") Long id);
+
+    /**
+     * Bank transfers of this amount whose money the bank may now be sending back: the open ones first,
+     * then those it had accepted and we refunded. One it refused at once never left, so it cannot return.
+     */
+    @Query("""
+        SELECT t FROM TransactionLog t
+        WHERE t.userId = :userId
+          AND ABS(t.amount) = :amount
+          AND t.createdAt > :since
+          AND (t.reference LIKE 'WD-%' OR t.reference LIKE 'EXT-%' OR t.reference LIKE 'AUTO-EXT-%')
+          AND t.reference NOT LIKE '%-FEE'
+          AND (t.description IS NULL OR t.description NOT LIKE '%The bank sent the money back')
+          AND (t.status IN (com.moniewise.moniewise_backend.enums.TransactionStatus.PENDING,
+                            com.moniewise.moniewise_backend.enums.TransactionStatus.PROCESSING)
+               OR (t.providerReference IS NOT NULL
+                   AND t.status IN (com.moniewise.moniewise_backend.enums.TransactionStatus.FAILED,
+                                    com.moniewise.moniewise_backend.enums.TransactionStatus.REVERSED)))
+        ORDER BY CASE WHEN t.status IN (com.moniewise.moniewise_backend.enums.TransactionStatus.PENDING,
+                                        com.moniewise.moniewise_backend.enums.TransactionStatus.PROCESSING)
+                      THEN 0 ELSE 1 END, t.createdAt DESC
+        """)
+    List<TransactionLog> findTransfersTheBankMayReturn(@Param("userId") Long userId, @Param("amount") BigDecimal amount,
+                                                       @Param("since") LocalDateTime since, Pageable pageable);
+
+    /** True when money the bank sent back after this moment was already added to the wallet as a deposit. */
+    @Query("""
+        SELECT COUNT(t) > 0 FROM TransactionLog t
+        WHERE t.userId = :userId
+          AND t.amount = :amount
+          AND t.createdAt > :after
+          AND t.description LIKE 'Inbound transfer: %'
+          AND (LOWER(t.description) LIKE '%reversal%' OR LOWER(t.description) LIKE '%reversed%')
+        """)
+    boolean wasReturnedAsDeposit(@Param("userId") Long userId, @Param("amount") BigDecimal amount,
+                                 @Param("after") LocalDateTime after);
+
+    /** True when the friend's wallet was already credited for the payment we sent with this reference. */
+    @Query("""
+        SELECT COUNT(t) > 0 FROM TransactionLog t
+        WHERE t.userId = :friendId
+          AND t.amount = :amount
+          AND t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.COMPLETED
+          AND (t.reference = :sentAs OR t.reference = CONCAT('P2P-RB-WH-', :sentAs) OR t.providerReference = :sentAs)
+        """)
+    boolean friendWasCredited(@Param("friendId") Long friendId, @Param("amount") BigDecimal amount,
+                              @Param("sentAs") String sentAs);
+
     boolean existsByReference(String transactionReference);
 
     boolean existsByReferenceStartingWith(String referencePrefix);
@@ -120,6 +176,11 @@ public interface TransactionLogRepository extends JpaRepository<TransactionLog, 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT t FROM TransactionLog t WHERE t.reference = :reference")
     Optional<TransactionLog> findByReferenceForUpdate(@Param("reference") String reference);
+
+    /** By id, because a reference changes when the bank's own reference arrives. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT t FROM TransactionLog t WHERE t.id = :id")
+    Optional<TransactionLog> findByIdForUpdate(@Param("id") Long id);
 
     boolean existsBySourceEnvelopeIdAndTransactionTypeAndStatusInAndReferenceStartingWith(
             Long sourceEnvelopeId,
@@ -308,26 +369,79 @@ public interface TransactionLogRepository extends JpaRepository<TransactionLog, 
     );
 
     /**
-     * Finds envelope-to-external transfers that have been stuck in PROCESSING
-     * longer than the given cutoff time.  Used by the TSQ recovery scheduler to
-     * poll Rubies for a final status when the DR webhook is delayed or missing.
-     *
-     * <p>Only the main transfer log (ENVELOPE_TO_EXTERNAL, not the FEE companion)
-     * is returned, and only rows that have a {@code providerReference} (i.e. the
-     * Rubies NIP session ID) so the TSQ call has something to query against.
+     * Transfers through Rubies that still have no final answer, oldest first.
+     * <ul>
+     *   <li>Budget to a bank, accepted: however old, as long as it is open.</li>
+     *   <li>The bank's answer was lost, or the server stopped in between: for a week. An admin was told
+     *       long before that.</li>
+     *   <li>Wallet to a bank, accepted: for a day. Older ones date from before we asked about these.</li>
+     * </ul>
+     * The "-FEE" row beside a transfer follows the transfer, so it is left out.
      */
     @Query("""
         SELECT t FROM TransactionLog t
-        WHERE t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.PROCESSING
-          AND t.transactionType = com.moniewise.moniewise_backend.enums.TransactionType.ENVELOPE_TO_EXTERNAL
-          AND t.sourceEnvelopeId IS NOT NULL
-          AND t.providerReference IS NOT NULL
-          AND t.createdAt < :cutoff
+        WHERE t.createdAt < :olderThan
+          AND t.reference NOT LIKE '%-FEE'
+          AND (
+            (t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.PROCESSING
+              AND t.transactionType = com.moniewise.moniewise_backend.enums.TransactionType.ENVELOPE_TO_EXTERNAL
+              AND t.sourceEnvelopeId IS NOT NULL
+              AND t.providerReference IS NOT NULL)
+            OR (t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.PENDING
+              AND t.providerName = 'RUBIES'
+              AND t.createdAt > :weekAgo
+              AND (t.reference LIKE 'WP2P-RB-DB-%' OR t.reference LIKE 'P2P-RB-DB-P2P-RB-%'
+                   OR t.reference LIKE 'P2P-RB-SV-DB-P2P-RB-SV-%'
+                   OR t.reference LIKE 'EXT-%' OR t.reference LIKE 'AUTO-EXT-%'))
+            OR (t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.PROCESSING
+              AND t.providerName = 'RUBIES'
+              AND t.transactionType = com.moniewise.moniewise_backend.enums.TransactionType.WALLET_WITHDRAWAL
+              AND t.reference LIKE 'WD-%'
+              AND (t.createdAt > :dayAgo OR (t.providerReference IS NULL AND t.createdAt > :weekAgo)))
+          )
         ORDER BY t.createdAt ASC
         """)
-    List<TransactionLog> findProcessingEnvelopeExternalTransfers(
-            @Param("cutoff") java.time.LocalDateTime cutoff
+    List<TransactionLog> findOpenBankTransfers(
+            @Param("olderThan") LocalDateTime olderThan,
+            @Param("dayAgo") LocalDateTime dayAgo,
+            @Param("weekAgo") LocalDateTime weekAgo
     );
+
+    /** Budget-to-bank transfers the bank accepted before this moment and has not confirmed yet. */
+    @Query("""
+        SELECT t.reference FROM TransactionLog t
+        WHERE t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.PROCESSING
+          AND t.sourceEnvelopeId IS NOT NULL
+          AND (t.reference LIKE 'EXT-%' OR t.reference LIKE 'AUTO-EXT-%')
+          AND t.reference NOT LIKE '%-FEE'
+          AND t.createdAt < :olderThan
+        ORDER BY t.createdAt ASC
+        """)
+    List<String> findReferencesOfProcessingEnvelopeTransfers(@Param("olderThan") LocalDateTime olderThan);
+
+    /** Bank transfers that surely arrived and that the bank gave its own reference for, newest first. */
+    @Query("""
+        SELECT t FROM TransactionLog t
+        WHERE t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.COMPLETED
+          AND t.providerName = 'RUBIES'
+          AND t.createdAt > :since
+          AND (t.reference LIKE 'WD-%' OR t.reference LIKE 'EXT-%' OR t.reference LIKE 'AUTO-EXT-%')
+          AND t.reference NOT LIKE '%-FEE'
+          AND t.providerReference IS NOT NULL
+          AND t.providerReference <> t.reference
+        ORDER BY t.createdAt DESC
+        """)
+    List<TransactionLog> findLatestPaidBankTransfers(@Param("since") LocalDateTime since, Pageable pageable);
+
+    /** Fees we moved to our own Rubies account, newest first. Their reference is the one the bank got from us. */
+    @Query("""
+        SELECT t FROM TransactionLog t
+        WHERE t.status = com.moniewise.moniewise_backend.enums.TransactionStatus.COMPLETED
+          AND t.createdAt > :since
+          AND t.reference LIKE 'REV-%'
+        ORDER BY t.createdAt DESC
+        """)
+    List<TransactionLog> findLatestCollectedFees(@Param("since") LocalDateTime since, Pageable pageable);
 
     @Query("""
         SELECT t FROM TransactionLog t

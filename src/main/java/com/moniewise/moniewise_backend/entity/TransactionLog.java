@@ -300,6 +300,7 @@ package com.moniewise.moniewise_backend.entity;
 import com.moniewise.moniewise_backend.config.TransactionTypeConverter;
 import com.moniewise.moniewise_backend.enums.TransactionStatus;
 import com.moniewise.moniewise_backend.enums.TransactionType;
+import com.moniewise.moniewise_backend.utils.ShortText;
 
 import javax.persistence.*;
 import java.math.BigDecimal;
@@ -312,6 +313,8 @@ import java.time.LocalDateTime;
         @Index(name = "idx_txlog_budget_created", columnList = "budget_id, created_at")
 })
 public class TransactionLog {
+
+    private static final int DESCRIPTION_WIDTH = 255;
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -385,7 +388,21 @@ public class TransactionLog {
     @Column(name = "stamp_duty")
     private BigDecimal stampDuty;
 
+    /** The savings pot this money came from, so a transfer that fails later goes back to the right pot. */
+    @Column(name = "savings_goal_id")
+    private Long savingsGoalId;
+
     public TransactionLog() {
+    }
+
+    /**
+     * Bank errors are added to the description and can be long. A text that does not fit must never
+     * stop the refund it is saved with.
+     */
+    @PrePersist
+    @PreUpdate
+    void keepDescriptionWithinItsColumn() {
+        description = ShortText.fit(description, DESCRIPTION_WIDTH);
     }
 
     public TransactionLog(
@@ -602,6 +619,14 @@ public class TransactionLog {
         this.stampDuty = stampDuty;
     }
 
+    public Long getSavingsGoalId() {
+        return savingsGoalId;
+    }
+
+    public void setSavingsGoalId(Long savingsGoalId) {
+        this.savingsGoalId = savingsGoalId;
+    }
+
     public static class TransactionLogBuilder {
 
         private Long userId;
@@ -624,6 +649,7 @@ public class TransactionLog {
         private String description;
         private LocalDateTime createdAt;
         private BigDecimal stampDuty;
+        private Long savingsGoalId;
 
         TransactionLogBuilder() {
         }
@@ -728,6 +754,11 @@ public class TransactionLog {
             return this;
         }
 
+        public TransactionLogBuilder savingsGoalId(Long savingsGoalId) {
+            this.savingsGoalId = savingsGoalId;
+            return this;
+        }
+
         public TransactionLog build() {
             TransactionLog log = new TransactionLog();
 
@@ -751,6 +782,7 @@ public class TransactionLog {
             log.setDescription(this.description);
             log.setCreatedAt(this.createdAt);
             log.setStampDuty(this.stampDuty);
+            log.setSavingsGoalId(this.savingsGoalId);
 
             return log;
         }

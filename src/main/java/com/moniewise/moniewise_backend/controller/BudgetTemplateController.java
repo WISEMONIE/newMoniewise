@@ -4,6 +4,7 @@ import com.moniewise.moniewise_backend.dto.request.CreateFromTemplateRequest;
 import com.moniewise.moniewise_backend.dto.request.SaveTemplateRequest;
 import com.moniewise.moniewise_backend.dto.response.BudgetResponse;
 import com.moniewise.moniewise_backend.dto.response.BudgetTemplateResponse;
+import com.moniewise.moniewise_backend.exception.AlreadySentException;
 import com.moniewise.moniewise_backend.exception.InsufficientFundsException;
 import com.moniewise.moniewise_backend.service.BudgetTemplateService;
 import org.slf4j.Logger;
@@ -109,6 +110,8 @@ public class BudgetTemplateController {
             String email = authentication.getName();
             BudgetResponse response = templateService.createBudgetFromTemplate(id, request, email);
             return new ResponseEntity<>(response, HttpStatus.CREATED);
+        } catch (AlreadySentException repeat) {
+            throw repeat; // the global handler adds what the app reads
         } catch (InsufficientFundsException e) {
             Map<String, Object> body = insufficientBudgetCreationFundsBody(e);
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)

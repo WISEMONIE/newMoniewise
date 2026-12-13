@@ -322,7 +322,7 @@ public class WebhookService {
         String providerName   = gateway.getProviderName();
         String eventType      = gateway.extractWebhookEventType(cleanPayload);
         String externalRef    = gateway.extractWebhookReference(cleanPayload);
-        String idempotencyKey = generateIdempotencyKey(providerName, externalRef, cleanPayload);
+        String idempotencyKey = rubiesIdempotencyKey(providerName, eventType, externalRef, cleanPayload);
 
         logger.info("[RUBIES-WEBHOOK] eventType={} reference={} idempotencyKey={}",
                 eventType, externalRef, idempotencyKey);
@@ -360,6 +360,8 @@ public class WebhookService {
                 walletWebhookService.processRubiesDepositWebhook(cleanPayload);
 
             } else {
+                // Includes TRANSFER.PENDING: no money moves on "not yet" or on a code that says neither
+                // yes nor no. ProcessingTransferRecoveryScheduler asks the bank about open transfers.
                 logger.info("[RUBIES-WEBHOOK] Unhandled event type '{}' — stored for review", eventType);
             }
 
@@ -370,6 +372,16 @@ public class WebhookService {
             webhookEventService.markFailed(event.getId(), e.getMessage());
             throw e;
         }
+    }
+
+    /**
+     * One message is handled once. A credit keeps the bare payment reference, as before. Every other
+     * message also carries its type, because the same reference can come as "pending" and then as
+     * "done", and as the sender's debit and the receiver's credit: one must not hide the other.
+     */
+    private String rubiesIdempotencyKey(String providerName, String eventType, String reference, String payload) {
+        String key = generateIdempotencyKey(providerName, reference, payload);
+        return isRubiesDepositEvent(eventType) ? key : eventType + ":" + key;
     }
 
     // ── Rubies webhook authenticity check ────────────────────────────────────

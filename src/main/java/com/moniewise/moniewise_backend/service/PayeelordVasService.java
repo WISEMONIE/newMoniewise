@@ -90,6 +90,11 @@ public class PayeelordVasService {
         }
     }
 
+    /** The same purchase is never made twice when the app asks again. */
+    @Autowired
+    @Lazy
+    private TransferOnceService transferOnce;
+
     private static final Logger logger = LoggerFactory.getLogger(PayeelordVasService.class);
     private static final String RECOVERY_ESCALATED_MARKER = "[RECOVERY_ESCALATED]";
 
@@ -145,12 +150,16 @@ public class PayeelordVasService {
     // ── Airtime purchase ──────────────────────────────────────────────────────
 
     public PayeelordVasTransaction purchaseAirtime(Long userId, AirtimePurchaseRequest request) {
-        User user = loadUser(userId);
-        verifyPin(user, request.getTransactionPin());
-
         String network = request.getNetwork().trim().toUpperCase();
         String mobileNumber = request.getMobileNumber().trim();
         BigDecimal amount = request.getAmount();
+
+        TransferOnceService.Intent intent = new TransferOnceService.Intent(
+                "AIRTIME", request.getEnvelopeId(), amount, network + '|' + mobileNumber);
+        transferOnce.refuseRepeat(userId, intent);
+
+        User user = loadUser(userId);
+        verifyPin(user, request.getTransactionPin());
 
         PayeelordPricingService.VasPricing pricing = pricingService.priceAirtime(amount);
         checkOutflow(userId, pricing.sellingAmount(), com.moniewise.moniewise_backend.aml.OutflowGuard.Channel.AIRTIME);
@@ -161,7 +170,7 @@ public class PayeelordVasService {
 
         PayeelordVasTransaction txn = self.openPurchase(
                 userId, user.getEmail(), request.getEnvelopeId(),
-                VasTransactionType.AIRTIME, reference, network, mobileNumber, null, pricing);
+                VasTransactionType.AIRTIME, reference, network, mobileNumber, null, pricing, intent);
 
         // The funds are already validated + held above. Hand the slow provider
         // call (up to ~45s) off to a background thread and return PENDING now, so
@@ -238,12 +247,18 @@ public class PayeelordVasService {
     // ── Data purchase ─────────────────────────────────────────────────────────
 
     public PayeelordVasTransaction purchaseData(Long userId, DataPurchaseRequest request) {
+        String mobileNumber = request.getMobileNumber().trim();
+        String dataId = request.getDataId().trim();
+
+        // No amount: a repeat is the same purchase even when the plan's price changed in between.
+        TransferOnceService.Intent intent = new TransferOnceService.Intent(
+                "DATA", request.getEnvelopeId(), null, dataId + '|' + mobileNumber);
+        transferOnce.refuseRepeat(userId, intent);
+
         User user = loadUser(userId);
         verifyPin(user, request.getTransactionPin());
 
-        String mobileNumber = request.getMobileNumber().trim();
-
-        PayeelordDataPlan plan = dataPlanRepository.findByDataId(request.getDataId().trim())
+        PayeelordDataPlan plan = dataPlanRepository.findByDataId(dataId)
                 .orElseThrow(() -> new IllegalArgumentException("That data plan is no longer available. Please pick another."));
 
         if (!plan.isActive()) {
@@ -259,7 +274,7 @@ public class PayeelordVasService {
 
         PayeelordVasTransaction txn = self.openPurchase(
                 userId, user.getEmail(), request.getEnvelopeId(),
-                VasTransactionType.DATA, reference, plan.getNetworkName(), mobileNumber, plan, pricing);
+                VasTransactionType.DATA, reference, plan.getNetworkName(), mobileNumber, plan, pricing, intent);
 
         // Funds validated + held above. Deliver in the background and return
         // PENDING immediately (pass plan primitives, not the detached entity, so
@@ -328,7 +343,9 @@ public class PayeelordVasService {
                                                  String network,
                                                  String mobileNumber,
                                                  PayeelordDataPlan dataPlan,
-                                                 PayeelordPricingService.VasPricing pricing) {
+                                                 PayeelordPricingService.VasPricing pricing,
+                                                 TransferOnceService.Intent intent) {
+        TransferOnceService.Claim claim = transferOnce.claim(userId, intent);
         BigDecimal sellingAmount = pricing.sellingAmount();
 
         Wallet wallet;
@@ -366,7 +383,7 @@ public class PayeelordVasService {
         txn.setCreatedAt(LocalDateTime.now());
         txn.setUpdatedAt(LocalDateTime.now());
         PayeelordVasTransaction saved = transactionRepository.save(txn);
-        upsertLedgerEntry(saved, describeVasPurchase(saved), TransactionStatus.PROCESSING);
+        transferOnce.link(claim, upsertLedgerEntry(saved, describeVasPurchase(saved), TransactionStatus.PROCESSING));
         return saved;
     }
 
@@ -735,8 +752,10 @@ public class PayeelordVasService {
      * Keeps the user-facing Activity ledger in sync with the Payeelord-specific
      * audit row. Best-effort: the VAS transaction row remains the reconciliation
      * source of truth if this shared-ledger write ever hiccups.
+     *
+     * @return the id of the Activity row, null when it could not be written
      */
-    private void upsertLedgerEntry(PayeelordVasTransaction txn, String description, TransactionStatus status) {
+    private Long upsertLedgerEntry(PayeelordVasTransaction txn, String description, TransactionStatus status) {
         try {
             TransactionLog log = transactionLogRepository.findByReference(txn.getReference())
                     .orElseGet(TransactionLog::new);
@@ -750,10 +769,11 @@ public class PayeelordVasService {
             if (log.getCreatedAt() == null) {
                 log.setCreatedAt(txn.getCreatedAt() != null ? txn.getCreatedAt() : LocalDateTime.now());
             }
-            transactionLogRepository.save(log);
+            return transactionLogRepository.save(log).getId();
         } catch (Exception e) {
             logger.error("[PayeelordVAS] Failed to sync ledger entry for ref={}: {}",
                     txn.getReference(), e.getMessage());
+            return null;
         }
     }
 
