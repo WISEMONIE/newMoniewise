@@ -241,6 +241,8 @@ public class EnvelopeService {
         if (sourceId.equals(targetId)) throw new IllegalArgumentException("Source and target envelopes must be different");
 
         User user = userService.findByEmail(email);
+        transferOnce.claimMove(user.getId(), new TransferOnceService.Intent(
+                "ENVELOPE_TO_ENVELOPE", sourceId, BigDecimal.valueOf(amount), String.valueOf(targetId)));
 
         List<Envelope> lockedEnvelopes = envelopeRepository.findAllByIdInForUpdate(List.of(sourceId, targetId));
         Envelope source = lockedEnvelopes.stream()
@@ -1630,36 +1632,13 @@ public class EnvelopeService {
         return value == null || value.trim().isEmpty();
     }
 
-    @Transactional
-    public EnvelopeResponse createEnvelope(EnvelopeRequest request, String email, boolean isSilent) {
-        Budget budget = budgetRepository.findById(request.getBudgetId())
-                .orElseThrow(() -> new EntityNotFoundException("Budget not found with ID: " + request.getBudgetId()));
-
-        if (!budget.getUser().getEmail().equals(email)) {
-            throw new SecurityException("Unauthorized access to budget");
-        }
-        if (budget.getStatus() != BudgetStatus.ACTIVE) {
-            throw new IllegalArgumentException("Can only add envelopes to active budgets");
-        }
-
-        Envelope envelope = createEnvelopeEntity(request, budget, email, isSilent);
-        return toResponse(envelope);
-    }
-
-    Envelope createEnvelopeEntity(EnvelopeRequest request, Budget budget, String email, boolean isSilent) {
-        return createEnvelopeEntity(request, budget, email, isSilent, false);
-    }
-
+    /**
+     * Part of creating a budget, which works out every exact amount and takes the money from the wallet.
+     * This method takes nothing, so nothing else may call it.
+     */
     Envelope createEnvelopeEntity(EnvelopeRequest request, Budget budget, String email,
                                   boolean isSilent, boolean deferScheduling) {
-        BigDecimal amount;
-        if (request.getExactAmount() != null && request.getExactAmount().compareTo(BigDecimal.ZERO) > 0) {
-            amount = request.getExactAmount();
-        } else {
-            amount = budget.getTotalAmount()
-                    .multiply(request.getPercentage())
-                    .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
-        }
+        BigDecimal amount = request.getExactAmount();
 
         long budgetDurationDays = (budget.getStartDate() != null && budget.getEndDate() != null)
                 ? java.time.temporal.ChronoUnit.DAYS.between(budget.getStartDate(), budget.getEndDate()) + 1
@@ -1782,7 +1761,7 @@ public class EnvelopeService {
         Envelope envelope = envelopeRepository.findByIdAndBudget_UserEmail(envelopeId, email)
                 .orElseThrow(() -> new EntityNotFoundException("Envelope not found or not accessible"));
         Budget b = envelope.getBudget();
-        // +1: see createEnvelope() above - matches the frontend's inclusive
+        // +1: see createEnvelopeEntity() above - matches the frontend's inclusive
         // day count instead of ChronoUnit.DAYS.between()'s exclusive one.
         long updDuration = (b.getStartDate() != null && b.getEndDate() != null)
                 ? java.time.temporal.ChronoUnit.DAYS.between(b.getStartDate(), b.getEndDate()) + 1

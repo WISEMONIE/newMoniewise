@@ -8,6 +8,7 @@ import com.moniewise.moniewise_backend.dto.request.WithdrawSavingsRequest;
 import com.moniewise.moniewise_backend.dto.request.WithdrawalRequest;
 import com.moniewise.moniewise_backend.entity.SavingsGoal;
 import com.moniewise.moniewise_backend.entity.User;
+import com.moniewise.moniewise_backend.exception.AlreadySentException;
 import com.moniewise.moniewise_backend.security.AuthenticatedUserHolder;
 import com.moniewise.moniewise_backend.service.MarkupCalculatorService;
 import com.moniewise.moniewise_backend.service.SavingsService;
@@ -64,6 +65,8 @@ public class SavingsController {
 
             return new ResponseEntity<>(createdGoal, HttpStatus.CREATED);
 
+        } catch (AlreadySentException repeat) {
+            throw repeat; // the global handler adds what the app reads
         } catch (IllegalArgumentException | IllegalStateException e) {
             // Catches validation errors like "Duplicate Name" or "Insufficient Funds"
             logger.warn("Savings creation failed for {}: {}", principal.getName(), e.getMessage());
@@ -243,6 +246,8 @@ public class SavingsController {
 
             return ResponseEntity.ok(updatedGoal);
 
+        } catch (AlreadySentException repeat) {
+            throw repeat; // the global handler adds what the app reads
         } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
             logger.warn("Manual top-up failed for {}: {}", principal.getName(), e.getMessage());
             return ResponseEntity.badRequest().body(e.getMessage());

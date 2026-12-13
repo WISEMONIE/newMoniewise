@@ -9,6 +9,8 @@ import com.moniewise.moniewise_backend.dto.request.ExternalTransferRequest;
 import com.moniewise.moniewise_backend.dto.request.P2PTransferRequest;
 import com.moniewise.moniewise_backend.dto.response.EnvelopeResponse;
 import com.moniewise.moniewise_backend.dto.response.ExternalTransferResponse;
+import com.moniewise.moniewise_backend.exception.AlreadySentException;
+import com.moniewise.moniewise_backend.exception.EntityNotFoundException;
 import com.moniewise.moniewise_backend.enums.TransactionStatus;
 import com.moniewise.moniewise_backend.repository.BudgetRepository;
 import com.moniewise.moniewise_backend.service.EnvelopeService;
@@ -49,7 +51,10 @@ public class EnvelopeController {
 
             envelopeService.moveMoney(id, targetId, amount, email, withdrawalReason);
             return ResponseEntity.ok("Money moved successfully");
-        } catch (IllegalArgumentException e) {
+        } catch (AlreadySentException repeat) {
+            throw repeat; // the global handler adds what the app reads
+        } catch (IllegalArgumentException | IllegalStateException | EntityNotFoundException e) {
+            // Never as a server error: the app takes that for a lost answer and hides the reason.
             return ResponseEntity.badRequest().body(e.getMessage());
         } catch (SecurityException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(e.getMessage());
@@ -143,18 +148,6 @@ public class EnvelopeController {
             throw new IllegalArgumentException("Account number must be a 10-digit NUBAN");
         }
     }
-
-           // Create an envelope
-           // Create Envelope
-   @PostMapping
-   public ResponseEntity<EnvelopeResponse> createEnvelope(
-           @RequestBody EnvelopeRequest request,
-           Authentication authentication
-   ) {
-       String email = authentication.getName();
-       EnvelopeResponse response = envelopeService.createEnvelope(request, email, false);
-       return new ResponseEntity<>(response, HttpStatus.CREATED);
-   }
 
     /** The Withdraw screen: every envelope with what can go to a bank right now. */
     @GetMapping("/withdrawable")

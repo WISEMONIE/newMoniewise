@@ -193,6 +193,9 @@ public class SavingsService {
         BigDecimal initialDeposit = request.getInitialDeposit();
         LocalDate maturityDate = request.getMaturityDate();
 
+        transferOnce.claimMove(userId, new TransferOnceService.Intent("NEW_SAVINGS", null, initialDeposit,
+                name + '|' + targetAmount + '|' + maturityDate));
+
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
@@ -469,6 +472,9 @@ public class SavingsService {
      */
     @Transactional(rollbackFor = Exception.class)
     public SavingsGoal withdrawSavings(Long userId, Long savingsGoalId, BigDecimal requestedAmount) {
+        transferOnce.claimMove(userId, new TransferOnceService.Intent(
+                "SAVINGS_TO_WALLET", savingsGoalId, requestedAmount, null));
+
         SavingsGoal goal = savingsGoalRepository.findByIdForUpdate(savingsGoalId)
                 .orElseThrow(() -> new IllegalArgumentException("Savings goal not found"));
 
@@ -1135,6 +1141,8 @@ public class SavingsService {
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Top-up amount must be greater than zero.");
         }
+        transferOnce.claimMove(userId, new TransferOnceService.Intent(
+                "WALLET_TO_SAVINGS", savingsGoalId, amount, null));
 
         SavingsGoal preview = savingsGoalRepository.findById(savingsGoalId)
                 .orElseThrow(() -> new IllegalArgumentException("Savings Goal not found"));

@@ -76,6 +76,13 @@ public class BudgetService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private WelcomeGiftService welcomeGift;
 
+    private TransferOnceService transferOnce;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setTransferOnce(TransferOnceService transferOnce) {
+        this.transferOnce = transferOnce;
+    }
+
     /** Short-lived cache for read-heavy GET /budgets/{id}/envelopes calls. */
     private static final String ENVELOPES_CACHE_PREFIX = "envelopes:";
     private static final long ENVELOPES_CACHE_TTL_SECS = 30;
@@ -326,6 +333,10 @@ public class BudgetService {
 
             BigDecimal oldAmount = finalAmounts.get(largest);
             finalAmounts.put(largest, oldAmount.add(roundingError));
+        }
+        // Below zero means the other envelopes together hold more than the person pays for.
+        if (finalAmounts.values().stream().anyMatch(amount -> amount.signum() < 0)) {
+            throw new IllegalArgumentException("Your envelopes add up to more than the budget.");
         }
         return finalAmounts;
     }
@@ -797,6 +808,11 @@ public class BudgetService {
     public BudgetResponse createBudget(BudgetRequest request, String email) {
         User user = userService.findByEmail(email);
         logger.debug("Starting budget creation for {}", email);
+        // The envelopes are left out on purpose: someone who got no answer may change one and try again,
+        // and must not end up with two budgets.
+        transferOnce.claimMove(user.getId(), new TransferOnceService.Intent("NEW_BUDGET", null,
+                request.getTotalAmount(),
+                request.getName() + '|' + request.getStartDate() + '|' + request.getEndDate()));
 
         if (!walletRepository.existsByUser(user)) {
             throw new IllegalArgumentException("A wallet is required before a budget can be created.");
@@ -1372,6 +1388,8 @@ public class BudgetService {
         }
 
         User user = userService.findByEmail(email);
+        transferOnce.claimMove(user.getId(), new TransferOnceService.Intent(
+                "WALLET_TO_BUDGET", budgetId, topupAmount, null));
         Budget budget = budgetRepository.findByIdForUpdate(budgetId)
                 .orElseThrow(() -> new IllegalArgumentException("Budget not found"));
         if (!budget.getUser().getId().equals(user.getId())) {

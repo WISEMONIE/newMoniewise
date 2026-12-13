@@ -14,7 +14,10 @@ import javax.persistence.Table;
 import javax.persistence.UniqueConstraint;
 import java.time.LocalDateTime;
 
-/** The app's own code for one transfer. Two requests with the same code are the same transfer. */
+/**
+ * The app's own code for one transfer, or for one move of money inside the app. Two requests with the
+ * same code are the same one.
+ */
 @Getter
 @Setter
 @NoArgsConstructor
@@ -45,6 +48,10 @@ public class TransferCode {
     /** The app gave up on this code before the transfer reached us, so it must never be sent. */
     @Column(nullable = false)
     private boolean closed;
+
+    /** Money that moved inside the app. No bank is asked, so it is finished once this row is saved. */
+    @Column(nullable = false)
+    private boolean done;
 
     @Column(name = "created_at", nullable = false)
     private LocalDateTime createdAt;

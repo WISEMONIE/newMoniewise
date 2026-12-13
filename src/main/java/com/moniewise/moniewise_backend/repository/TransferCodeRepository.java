@@ -23,18 +23,18 @@ public interface TransferCodeRepository extends JpaRepository<TransferCode, Long
      */
     @Modifying
     @Query(value = """
-            INSERT INTO transfer_codes (user_id, code, details, closed, created_at)
-            VALUES (:userId, :code, :details, FALSE, :at)
+            INSERT INTO transfer_codes (user_id, code, details, closed, done, created_at)
+            VALUES (:userId, :code, :details, FALSE, :done, :at)
             ON CONFLICT (user_id, code) DO NOTHING
             """, nativeQuery = true)
     int take(@Param("userId") Long userId, @Param("code") String code, @Param("details") String details,
-             @Param("at") LocalDateTime at);
+             @Param("done") boolean done, @Param("at") LocalDateTime at);
 
     /** Closes a code no transfer has taken yet. Does nothing when one has. */
     @Modifying
     @Query(value = """
-            INSERT INTO transfer_codes (user_id, code, closed, created_at)
-            VALUES (:userId, :code, TRUE, :at)
+            INSERT INTO transfer_codes (user_id, code, closed, done, created_at)
+            VALUES (:userId, :code, TRUE, FALSE, :at)
             ON CONFLICT (user_id, code) DO NOTHING
             """, nativeQuery = true)
     int closeUnused(@Param("userId") Long userId, @Param("code") String code, @Param("at") LocalDateTime at);

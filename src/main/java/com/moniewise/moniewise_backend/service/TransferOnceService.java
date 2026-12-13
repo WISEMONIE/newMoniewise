@@ -28,7 +28,8 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * The same transfer is never sent twice, and the same airtime or data is never bought twice.
+ * The same transfer is never sent twice, the same airtime or data is never bought twice, and money
+ * never moves twice inside the app (savings, budgets, envelopes).
  *
  * <p>{@code @Transactional} cannot do this: it keeps the steps of one request together, but a second
  * request is a new transaction that knows nothing about the first. So the app gives every transfer its
@@ -76,9 +77,10 @@ public class TransferOnceService {
      * What makes two requests the same transfer.
      *
      * @param kind        such as WALLET_TO_BANK
-     * @param source      the envelope or savings pot, null for the wallet
-     * @param amount      how much, null when the destination already says it (a data plan)
-     * @param destination the bank and account, the friend's email or phone, or the phone number
+     * @param source      the envelope, savings pot or budget it is about, null for the wallet
+     * @param amount      how much, null when the rest already says it (a data plan, a whole savings pot)
+     * @param destination the bank and account, the friend's email or phone, the phone number, or what
+     *                    tells a new budget or savings pot apart from another
      */
     public record Intent(String kind, Long source, BigDecimal amount, String destination) {
 
@@ -133,6 +135,20 @@ public class TransferOnceService {
      */
     @Transactional(propagation = Propagation.MANDATORY)
     public Claim claim(Long userId, Intent intent) {
+        return take(userId, intent, false);
+    }
+
+    /**
+     * The same for money that moves inside the app. No bank is asked, so the move is finished as soon as
+     * the transaction that calls this is saved. Call it before the name, the balance or anything else is
+     * checked: after a lost answer the person must hear that it went through, not that the name is taken.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void claimMove(Long userId, Intent intent) {
+        take(userId, intent, true);
+    }
+
+    private Claim take(Long userId, Intent intent, boolean done) {
         if (!askedOverTheWeb()) {
             return null;
         }
@@ -142,7 +158,7 @@ public class TransferOnceService {
             refuseRecentTwin(userId, intent);
             code = "server-" + UUID.randomUUID();
         }
-        if (codes.take(userId, code, intent.fingerprint(), LocalDateTime.now()) == 0) {
+        if (codes.take(userId, code, intent.fingerprint(), done, LocalDateTime.now()) == 0) {
             refuse(codes.findByUserIdAndCode(userId, code).orElseThrow(), intent);
         }
         return new Claim(userId, code);
@@ -176,6 +192,9 @@ public class TransferOnceService {
     private Answer answer(TransferCode c) {
         if (c.isClosed()) {
             return new Answer(State.STOPPED, null);
+        }
+        if (c.isDone()) {
+            return new Answer(State.SENT, null);
         }
         return (c.getLogId() == null ? java.util.Optional.<TransactionLogRepository.Outcome>empty()
                 : logs.findOutcomeById(c.getLogId()))
@@ -212,8 +231,8 @@ public class TransferOnceService {
                 logger.info("[TransferOnce] Same transfer within {} refused: user={} state={} ref={}",
                         REPEAT_WINDOW, userId, a.state(), a.reference());
                 throw new AlreadySentException(a.state(), a.reference(),
-                        "You just sent exactly this a moment ago. Please check your history. "
-                                + "To send it again, wait " + REPEAT_WINDOW.toMinutes() + " minutes.");
+                        "You just did exactly this a moment ago. Please check your history. "
+                                + "To do it again, wait " + REPEAT_WINDOW.toMinutes() + " minutes.");
             }
         }
     }
@@ -223,7 +242,7 @@ public class TransferOnceService {
             case SENT -> "This already went through. Please check your history before you do it again.";
             case PROCESSING -> "This is already on its way. Please check your history before you do it again.";
             case FAILED -> "This didn't go through and your money is back. Please start it again.";
-            case STOPPED, NOT_FOUND -> "Nothing was sent and your money hasn't moved. Please start it again.";
+            case STOPPED, NOT_FOUND -> "Your money hasn't moved. Please try again.";
         };
     }
 

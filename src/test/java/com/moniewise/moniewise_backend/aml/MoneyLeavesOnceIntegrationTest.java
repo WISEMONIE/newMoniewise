@@ -189,7 +189,9 @@ class MoneyLeavesOnceIntegrationTest extends TransferTestBase {
     void theWebAppMaySendTheCode() throws Exception {
         for (String path : List.of("/wallets/withdraw", "/wallets/transfer/p2p", "/envelopes/1/transfer-external",
                 "/envelopes/transfer/p2p", "/savings/1/transfer/bank", "/savings/1/transfer/p2p",
-                "/vas/airtime/purchase", "/vas/data/purchase", "/transfers/some-code/close")) {
+                "/vas/airtime/purchase", "/vas/data/purchase", "/transfers/some-code/close",
+                "/savings", "/savings/1/fund", "/savings/1/withdraw", "/budgets", "/budgets/1/topup",
+                "/budget-templates/1/create-budget", "/envelopes/1/move")) {
             MvcResult r = mvc.perform(options(path).header("Origin", "https://web.wisemonie.app")
                     .header("Access-Control-Request-Method", "POST")
                     .header("Access-Control-Request-Headers", "authorization, content-type, x-transfer-code")).andReturn();
