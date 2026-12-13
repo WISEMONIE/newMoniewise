@@ -165,6 +165,7 @@ public class AdminBudgetService {
         if (reason.length() > 500) {
             throw new IllegalArgumentException("Keep the reason under 500 characters.");
         }
+        envelopeRepository.findByBudgetIdForUpdate(budgetId);
         Budget budget = budgetRepository.findByIdForUpdate(budgetId)
                 .orElseThrow(() -> new NotCancellableException("That budget no longer exists."));
         requireAllowed(budget, scope);

@@ -629,6 +629,7 @@ public class BudgetLifeCycleManager {
                 try {
                     // 2. Process EACH budget in its own isolated transaction
                     transactionTemplate.execute(status -> {
+                        envelopeRepository.findByBudgetIdForUpdate(budgetId);
                         Budget budgetToExpire = budgetRepository.findByIdForUpdate(budgetId).orElse(null);
                         if (budgetToExpire == null
                                 || budgetToExpire.getStatus() != BudgetStatus.ACTIVE
@@ -648,6 +649,11 @@ public class BudgetLifeCycleManager {
                         return null;
                     });
                 } catch (Exception e) {
+                    if (ExceptionClassifier.isTransientConnectionError(e) || ExceptionClassifier.isLockConflict(e)) {
+                        // The database was busy. Nothing was saved, so the next run can end it.
+                        logger.warn("Budget ID {} could not end yet: {}", budgetId, ExceptionClassifier.rootCauseMessage(e));
+                        continue;
+                    }
                     logger.error("🚨 Failed to expire Budget ID {}. Quarantining.", budgetId, e);
 
                     // 3. Save Quarantine state in a NEW transaction so it doesn't roll back
@@ -1136,7 +1142,7 @@ public class BudgetLifeCycleManager {
         LocalDateTime now = fetchCurrentDateTimeFromDatabase();
         BigDecimal totalRefunded = BigDecimal.ZERO;
 
-        List<Envelope> envelopes = envelopeRepository.findByBudgetId(budget.getId());
+        List<Envelope> envelopes = envelopeRepository.findByBudgetIdForUpdate(budget.getId());
 
         for (Envelope envelope : envelopes) {
             scheduledTaskRepository.deleteByEnvelopeId(envelope.getId());
@@ -2241,7 +2247,7 @@ public class BudgetLifeCycleManager {
      */
     @Transactional
     public BigDecimal refundUnusedBudgetBalance(Budget budget, User user) {
-        List<Envelope> envelopes = envelopeRepository.findByBudgetId(budget.getId());
+        List<Envelope> envelopes = envelopeRepository.findByBudgetIdForUpdate(budget.getId());
         LocalDateTime now = LocalDateTime.now();
         BigDecimal totalRefunded = BigDecimal.ZERO;
         List<TransactionLog> logs = new ArrayList<>();

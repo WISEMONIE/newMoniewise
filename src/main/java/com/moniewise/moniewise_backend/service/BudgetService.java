@@ -1220,6 +1220,7 @@ public class BudgetService {
     @Transactional
     public BigDecimal deleteBudget(Long budgetId, String email) {
         User user = userService.findByEmail(email);
+        envelopeRepository.findByBudgetIdForUpdate(budgetId);
         Budget budget = budgetRepository.findByIdForUpdate(budgetId)
                 .orElseThrow(() -> new IllegalArgumentException("Budget not found with ID: " + budgetId));
         if (!budget.getUser().getId().equals(user.getId())) {

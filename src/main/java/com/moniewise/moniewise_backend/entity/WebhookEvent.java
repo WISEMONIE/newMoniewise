@@ -1,5 +1,6 @@
 package com.moniewise.moniewise_backend.entity;
 
+import com.moniewise.moniewise_backend.utils.ShortText;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -71,5 +72,12 @@ public class WebhookEvent {
         if (receivedAt == null) {
             receivedAt = LocalDateTime.now();
         }
+        keepErrorWithinItsColumn();
+    }
+
+    /** A long error must not stop the event from being marked as failed. */
+    @PreUpdate
+    public void keepErrorWithinItsColumn() {
+        errorMessage = ShortText.fit(errorMessage, 255);
     }
 }

@@ -5,7 +5,6 @@ import com.moniewise.moniewise_backend.entity.Envelope;
 import com.moniewise.moniewise_backend.entity.RevenueLog;
 import com.moniewise.moniewise_backend.entity.TransactionLog;
 import com.moniewise.moniewise_backend.entity.Wallet;
-import com.moniewise.moniewise_backend.enums.BudgetStatus;
 import com.moniewise.moniewise_backend.enums.NotificationType;
 import com.moniewise.moniewise_backend.enums.TransactionStatus;
 import com.moniewise.moniewise_backend.exception.EntityNotFoundException;
@@ -74,6 +73,16 @@ public class ExternalTransferSettlementService {
 
     @Transactional
     public void settleExternalTransfer(String reference, String status) {
+        settleExternalTransfer(reference, status, null);
+    }
+
+    /**
+     * Finishes a transfer from a budget to a bank, once. A second call changes nothing.
+     *
+     * @param sessionId the bank's own reference when the transfer does not have it yet, or null
+     */
+    @Transactional
+    public void settleExternalTransfer(String reference, String status, String sessionId) {
 
         TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(reference)
                 .or(() -> transactionLogRepository.findEnvelopeTransferByProviderReferenceForUpdate(reference))
@@ -100,6 +109,13 @@ public class ExternalTransferSettlementService {
         BigDecimal totalDebit = transferAmount.add(nipFee).add(markupFee);
 
         if (isSuccessful(status)) {
+            // The push "you sent" goes out when the bank accepts a transfer. If its answer was lost,
+            // the customer only saw "processing" and has not been told yet.
+            boolean notToldYet = txn.getStatus() == TransactionStatus.PENDING;
+            if (txn.getProviderReference() == null && sessionId != null && !sessionId.isBlank()) {
+                txn.setProviderReference(sessionId);
+            }
+
             // Fees were already deducted from the wallet at initiation — only release the
             // envelope hold for the send amount (totalDebit is NOT used here any more).
             source.setHeldAmount(source.getHeldAmount().subtract(transferAmount).max(BigDecimal.ZERO));
@@ -146,6 +162,8 @@ public class ExternalTransferSettlementService {
 
             if (isAutoTransfer(txn)) {
                 notifyAutoTransferCompleted(txn, source, transferAmount);
+            } else if (notToldYet) {
+                notifyTransferSent(txn, transferAmount);
             }
 
             if (source.getBudget() != null) {
@@ -156,29 +174,10 @@ public class ExternalTransferSettlementService {
             }
 
         } else if (isFailed(status)) {
-            // On failure: release the hold and refund the send amount.
-            source.setHeldAmount(source.getHeldAmount().subtract(transferAmount).max(BigDecimal.ZERO));
-
-            // If the budget is already COMPLETED (expired), the envelope amounts were zeroed at
-            // expiry time and the user's refund has already been paid out. Restoring to
-            // remainingAmount of a dead envelope leaves the money inaccessible forever.
-            // Instead, fund the wallet directly so the user gets their money back.
-            Budget parentBudget = source.getBudget();
-            String refundTarget;
-            if (parentBudget != null && BudgetStatus.COMPLETED == parentBudget.getStatus()) {
-                String msg = String.format(
-                        "Refund ₦%,.2f — bank transfer failed after budget '%s' ended",
-                        transferAmount,
-                        parentBudget.getName() != null ? parentBudget.getName() : parentBudget.getId().toString()
-                );
-                walletService.fundWallet(txn.getUserId(), transferAmount, msg, false);
-                logger.info("[ExternalTransfer] Budget {} already COMPLETED — refunded ₦{} directly to wallet for user {} (ref={})",
-                        parentBudget.getId(), transferAmount, txn.getUserId(), txn.getReference());
-                refundTarget = "wallet";
-            } else {
-                source.setRemainingAmount(source.getRemainingAmount().add(transferAmount));
-                refundTarget = "envelope";
-            }
+            // On failure: release the hold and refund the send amount. To the wallet when the
+            // budget has ended or was deleted: nobody can reach its envelopes any more.
+            String refundTarget = HeldBudgetMoney.giveBack(
+                    source, transferAmount, txn.getUserId(), "bank transfer", walletService);
 
             txn.setStatus(TransactionStatus.REVERSED);
             txn.setDescription(appendDescription(txn.getDescription(),
@@ -255,6 +254,21 @@ public class ExternalTransferSettlementService {
         return txn != null
                 && txn.getReference() != null
                 && txn.getReference().startsWith("AUTO-EXT-");
+    }
+
+    private void notifyTransferSent(TransactionLog txn, BigDecimal transferAmount) {
+        String recipient = txn.getExternalAccountName() != null && !txn.getExternalAccountName().isBlank()
+                ? txn.getExternalAccountName()
+                : "the recipient";
+        notificationService.sendNotification(
+                txn.getUserId().toString(),
+                String.format("Your transfer of ₦%,.2f to %s was successful.", transferAmount, recipient),
+                NotificationType.EXTERNAL_TRANSFER,
+                txn.getBudgetId(),
+                txn.getSourceEnvelopeId(),
+                actionTypeForEnvelope(txn),
+                redirectUrlForEnvelope(txn)
+        );
     }
 
     private void notifyAutoTransferCompleted(TransactionLog txn, Envelope source, BigDecimal transferAmount) {

@@ -10,6 +10,7 @@ import com.moniewise.moniewise_backend.enums.TransactionType;
 import com.moniewise.moniewise_backend.exception.EntityNotFoundException;
 import com.moniewise.moniewise_backend.psp.PaymentGateway;
 import com.moniewise.moniewise_backend.psp.PaymentGatewayResolver;
+import com.moniewise.moniewise_backend.psp.TransferOutcomeUnknownException;
 import com.moniewise.moniewise_backend.psp.rubies.RubiesGateway;
 import com.moniewise.moniewise_backend.repository.*;
 import org.slf4j.Logger;
@@ -156,6 +157,8 @@ public class EnvelopeAutoTransferService {
      *   2. the transfer request to the bank, outside any transaction;
      *   3. short transaction: PROCESSING (settled later by TSQ/webhook, as before), or
      *      on refusal undo exactly what step 1 took, then rethrow so the scheduler retries.
+     * From the moment the bank may have the transfer nothing is thrown any more: the scheduler would
+     * send it again. The money stays held and the follow-up asks the bank what happened.
      */
     public void executeAutoTransfer(Long envelopeId) {
         PendingAuto p = autoTx().execute(status -> startAutoTransfer(envelopeId));
@@ -177,23 +180,22 @@ public class EnvelopeAutoTransferService {
                     p.reference(),
                     "Auto-transfer from " + p.envelopeName()
             );
+        } catch (TransferOutcomeUnknownException unknown) {
+            logger.error("Auto-transfer: the bank's answer was lost, the money stays held: envelope={}, ref={}, cause={}",
+                    envelopeId, p.reference(), unknown.getMessage());
+            transferRecoveryScheduler.scheduleImmediateRecovery(p.reference(), null);
+            return;
         } catch (RuntimeException e) {
-            autoTx().executeWithoutResult(status -> failAutoTransfer(p, e));
+            autoTx().executeWithoutResult(status -> failAutoTransfer(p, e.getMessage()));
             throw e;
         }
 
-        autoTx().executeWithoutResult(status -> {
-            TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference())
-                    .orElseThrow(() -> new IllegalStateException("Pending auto-transfer log missing: " + p.reference()));
-            txn.setProviderReference(providerRef);
-            txn.setStatus(TransactionStatus.PROCESSING);
-            transactionLogRepository.save(txn);
-            transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {
-                feeTxn.setStatus(TransactionStatus.PROCESSING);
-                transactionLogRepository.save(feeTxn);
-            });
-            monnieCacheInvalidationService.evictUserAfterCommit(p.userId());
-        });
+        try {
+            autoTx().executeWithoutResult(status -> acceptAutoTransfer(p, providerRef));
+        } catch (RuntimeException ours) {
+            logger.error("Auto-transfer sent, but the result was not saved: envelope={}, ref={}, sessionId={}",
+                    envelopeId, p.reference(), providerRef, ours);
+        }
 
         // After the PROCESSING state is saved, so the status poll can find it.
         transferRecoveryScheduler.scheduleImmediateRecovery(p.reference(), providerRef);
@@ -363,16 +365,32 @@ public class EnvelopeAutoTransferService {
                 config.getBankCode(), config.getBankName(), config.getAccountNumber(), config.getAccountName());
     }
 
+    /** Step 3, bank accepted: PROCESSING until the bank confirms it. */
+    private void acceptAutoTransfer(PendingAuto p, String providerRef) {
+        TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference())
+                .orElseThrow(() -> new IllegalStateException("Pending auto-transfer log missing: " + p.reference()));
+        if (txn.getStatus() != TransactionStatus.PENDING) {
+            return; // the bank's final answer arrived before we saved this one
+        }
+        txn.setProviderReference(providerRef);
+        txn.setStatus(TransactionStatus.PROCESSING);
+        transactionLogRepository.save(txn);
+        transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {
+            feeTxn.setStatus(TransactionStatus.PROCESSING);
+            transactionLogRepository.save(feeTxn);
+        });
+        monnieCacheInvalidationService.evictUserAfterCommit(p.userId());
+    }
+
     /** Step 3, bank refused: undo exactly what step 1 took (what the old rollback did). */
-    void failAutoTransfer(PendingAuto p, RuntimeException cause) {
+    void failAutoTransfer(PendingAuto p, String reason) {
         TransactionLog txn = transactionLogRepository.findByReferenceForUpdate(p.reference()).orElse(null);
         if (txn != null && txn.getStatus() != TransactionStatus.PENDING) {
             return; // already settled; never undo twice
         }
         Envelope envelope = envelopeRepository.findByIdForUpdate(p.envelopeId()).orElse(null);
         if (envelope != null) {
-            envelope.setHeldAmount(safeAmount(envelope.getHeldAmount()).subtract(p.amount()).max(BigDecimal.ZERO));
-            envelope.setRemainingAmount(safeAmount(envelope.getRemainingAmount()).add(p.amount()));
+            HeldBudgetMoney.giveBack(envelope, p.amount(), p.userId(), "bank transfer", walletService);
             envelopeRepository.save(envelope);
         }
         walletService.refundTransferFee(p.userId(), p.totalFee());
@@ -381,7 +399,7 @@ public class EnvelopeAutoTransferService {
         }
         if (txn != null) {
             txn.setStatus(TransactionStatus.FAILED);
-            txn.setDescription(txn.getDescription() + " | Failed: " + cause.getMessage());
+            txn.setDescription(txn.getDescription() + " | Failed: " + reason);
             transactionLogRepository.save(txn);
         }
         transactionLogRepository.findByReference(p.reference() + "-FEE").ifPresent(feeTxn -> {

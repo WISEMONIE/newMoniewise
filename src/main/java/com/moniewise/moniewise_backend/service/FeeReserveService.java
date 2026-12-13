@@ -231,6 +231,9 @@ public class FeeReserveService {
         walletRepository.findByUserIdForUpdate(userId); // wallet before reserve, the same order everywhere
         FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
         if (reserve == null) return;
+        if (feeReserveEstimateRepository.findByFeeReserveIdAndActiveTrue(reserve.getId()).isEmpty()) {
+            return; // No budget uses the reserve any more, so the money stays where the customer can reach it.
+        }
         Wallet wallet = walletRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new IllegalStateException("Wallet not found"));
         // Never push the wallet below zero if the user has already spent the refunded fee.

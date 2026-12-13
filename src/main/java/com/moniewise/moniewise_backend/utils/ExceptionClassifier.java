@@ -52,6 +52,17 @@ public final class ExceptionClassifier {
         return false;
     }
 
+    /** Two requests needed the same records at the same moment and the database stopped this one. */
+    public static boolean isLockConflict(Throwable throwable) {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current instanceof SQLException) {
+                String state = ((SQLException) current).getSQLState();
+                if ("40P01".equals(state) || "40001".equals(state) || "55P03".equals(state)) return true;
+            }
+        }
+        return false;
+    }
+
     public static String rootCauseMessage(Throwable throwable) {
         Throwable root = throwable;
         while (root != null && root.getCause() != null) {

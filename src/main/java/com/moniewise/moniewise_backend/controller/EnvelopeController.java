@@ -9,6 +9,7 @@ import com.moniewise.moniewise_backend.dto.request.ExternalTransferRequest;
 import com.moniewise.moniewise_backend.dto.request.P2PTransferRequest;
 import com.moniewise.moniewise_backend.dto.response.EnvelopeResponse;
 import com.moniewise.moniewise_backend.dto.response.ExternalTransferResponse;
+import com.moniewise.moniewise_backend.enums.TransactionStatus;
 import com.moniewise.moniewise_backend.repository.BudgetRepository;
 import com.moniewise.moniewise_backend.service.EnvelopeService;
 import org.slf4j.Logger;
@@ -22,6 +23,7 @@ import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 
 import javax.validation.Valid;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @RestController
@@ -64,7 +66,7 @@ public class EnvelopeController {
             Authentication authentication) {
 
         Logger logger = LoggerFactory.getLogger(BudgetController.class);
-        logger.info("POST /envelopes/{}/transfer-external called with payload: {}", id, request);
+        logger.info("POST /envelopes/{}/transfer-external amount={}", id, request.getAmount());
 
         try {
             String email = authentication.getName();
@@ -80,22 +82,7 @@ public class EnvelopeController {
                     request.getNarration(),
                     request.getTransactionPin()
             );
-            return ResponseEntity.ok(Map.of(
-                    "status", true,
-                    "message", "Transfer successful",
-                    "data", Map.of(
-                            "status", true,
-                            "message", "Transfer request has been received and is being processed",
-                            "data", Map.of(
-                                    "clientReference", transfer.getClientReference(),
-                                    "providerReference", transfer.getProviderReference(),
-                                    "amount", transfer.getAmount(),
-                                    "recipientName", transfer.getRecipientName(),
-                                    "bankName", transfer.getBankName(),
-                                    "status", transfer.getStatus().name()
-                            )
-                    )
-            ));
+            return sentToBank(transfer);
 
         } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
             // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
@@ -111,6 +98,28 @@ public class EnvelopeController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("message", "Error initiating transfer: " + (e.getMessage() != null ? e.getMessage() : "Unknown error")));
         }
+    }
+
+    /** 202 when the bank's answer was lost, as for {@link #sentToFriend}. */
+    private static ResponseEntity<?> sentToBank(ExternalTransferResponse transfer) {
+        HttpStatus status = transfer.getProviderReference() == null ? HttpStatus.ACCEPTED : HttpStatus.OK;
+        // Not Map.of: some of these can be empty, and the money has left by now.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("clientReference", transfer.getClientReference());
+        details.put("providerReference", transfer.getProviderReference());
+        details.put("amount", transfer.getAmount());
+        details.put("recipientName", transfer.getRecipientName());
+        details.put("bankName", transfer.getBankName());
+        details.put("status", transfer.getStatus().name());
+        return ResponseEntity.status(status).body(Map.of(
+                "status", true,
+                "message", "Transfer successful",
+                "data", Map.of(
+                        "status", true,
+                        "message", "Transfer request has been received and is being processed",
+                        "data", details
+                )
+        ));
     }
 
     private void validateTransferRequest(BudgetController.TransferExternalRequest request) {
@@ -240,22 +249,7 @@ public class EnvelopeController {
                 request.getTransactionPin()
         );
 
-        return ResponseEntity.ok(Map.of(
-                "status", true,
-                "message", "Transfer successful",
-                "data", Map.of(
-                        "status", true,
-                        "message", "Transfer request has been received and is being processed",
-                        "data", Map.of(
-                                "clientReference", transfer.getClientReference(),
-                                "providerReference", transfer.getProviderReference(),
-                                "amount", transfer.getAmount(),
-                                "recipientName", transfer.getRecipientName(),
-                                "bankName", transfer.getBankName(),
-                                "status", transfer.getStatus().name()
-                        )
-                )
-        ));
+        return sentToBank(transfer);
     }
 
 
@@ -266,11 +260,20 @@ public class EnvelopeController {
             Authentication authentication // Or however you get current user email
     ) {
         String email = authentication.getName(); // <--- Get email safely here
-        envelopeService.transferToMonieWiseUser(request, email);
-        return ResponseEntity.ok(Map.of(
-                "status", "success",
-                "message", "Transfer successful"
-        ));
+        return sentToFriend(envelopeService.transferToMonieWiseUser(request, email));
+    }
+
+    /**
+     * 202 when the bank has not told us yet what happened: the money is held, and we finish the transfer
+     * or give the money back as soon as we know.
+     */
+    static ResponseEntity<?> sentToFriend(TransactionStatus result) {
+        if (result == TransactionStatus.COMPLETED) {
+            return ResponseEntity.ok(Map.of("status", "success", "message", "Transfer successful"));
+        }
+        return ResponseEntity.accepted().body(Map.of(
+                "status", "processing",
+                "message", "Your transfer is on its way. We will tell you as soon as it arrives."));
     }
 
     // ================== DISBURSEMENT (THE CLAIM FLOW) =====================

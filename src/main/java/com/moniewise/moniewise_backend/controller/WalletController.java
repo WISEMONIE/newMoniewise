@@ -370,11 +370,7 @@ public class WalletController {
             Authentication authentication) {
         try {
             String email = authentication.getName();
-            walletService.transferFromWalletToUser(request, email);
-            return ResponseEntity.ok(Map.of(
-                    "status", "success",
-                    "message", "Transfer successful"
-            ));
+            return EnvelopeController.sentToFriend(walletService.transferFromWalletToUser(request, email));
         } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
             // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
             throw blocked;
@@ -416,7 +412,9 @@ public class WalletController {
             withdrawalData.put("remainingBalance", remainingBalance);
             withdrawalData.put("narration",        withdrawal.getNarration());
             withdrawalData.put("status",           withdrawal.getStatus().name());
-            return ResponseEntity.ok(Map.of(
+            // 202: the bank has not told us yet what happened. The money is held until we know.
+            HttpStatus status = WalletService.isUnanswered(withdrawal) ? HttpStatus.ACCEPTED : HttpStatus.OK;
+            return ResponseEntity.status(status).body(Map.of(
                     "status", true,
                     "message", "Transfer initiated. You will be notified once confirmed.",
                     "data", withdrawalData

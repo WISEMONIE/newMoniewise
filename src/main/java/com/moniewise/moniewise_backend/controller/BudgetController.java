@@ -268,6 +268,7 @@ public class BudgetController {
         private Double amount;
         private String withdrawalReason;
         private String narration;
+        @lombok.ToString.Exclude // never in a log
         private String transactionPin;
     }
 

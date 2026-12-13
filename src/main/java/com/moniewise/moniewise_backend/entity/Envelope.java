@@ -114,6 +114,7 @@ import com.vladmihalcea.hibernate.type.json.JsonBinaryType;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.Type;
 import org.hibernate.annotations.TypeDef;
 
@@ -122,7 +123,9 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Map;
 
+// Only changed columns are saved, so a release or a refresh can never write an old amount over a transfer.
 @Entity
+@DynamicUpdate
 @Getter
 @Setter
 @NoArgsConstructor

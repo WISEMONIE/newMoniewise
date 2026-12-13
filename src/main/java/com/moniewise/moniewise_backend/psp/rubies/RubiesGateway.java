@@ -6,6 +6,8 @@ import com.moniewise.moniewise_backend.dto.response.BvnVerificationResultDto;
 import com.moniewise.moniewise_backend.entity.User;
 import com.moniewise.moniewise_backend.exception.WalletProvisioningException;
 import com.moniewise.moniewise_backend.psp.PaymentGateway;
+import com.moniewise.moniewise_backend.psp.TransferCheck;
+import com.moniewise.moniewise_backend.psp.TransferOutcomeUnknownException;
 import com.moniewise.moniewise_backend.psp.WalletTransactionStatement;
 import com.moniewise.moniewise_backend.psp.rubies.dto.*;
 import com.moniewise.moniewise_backend.service.SystemConfigService;
@@ -16,12 +18,20 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
 import javax.annotation.PostConstruct;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.SSLHandshakeException;
 import java.math.BigDecimal;
+import java.net.ConnectException;
+import java.net.HttpRetryException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,7 +52,8 @@ import java.util.stream.Collectors;
  * Set {@code system_config.psp.active = RUBIES}. No code change required.
  *
  * <h3>Response codes</h3>
- * "00" = success, "09"/"90"/"99" = pending (poll TSQ), else = failed.
+ * "00" = success, "09"/"90"/"99" = pending (poll TSQ). Only codes that plainly say
+ * "not paid" count as failed; anything else is unknown. See {@link RubiesReply}.
  */
 @Component
 public class RubiesGateway implements PaymentGateway {
@@ -476,6 +487,9 @@ public class RubiesGateway implements PaymentGateway {
      * {@link #initiateTransfer} when the debit account details are available.
      *
      * <p><strong>amount is passed as STRING per Rubies spec.</strong>
+     *
+     * <p>Throws {@link TransferOutcomeUnknownException} when the money may have left, and a plain
+     * {@link RuntimeException} only when nothing was sent.
      */
     @Override
     public String initiateTransferWithContext(
@@ -522,19 +536,12 @@ public class RubiesGateway implements PaymentGateway {
      */
     private String doFundTransfer(String url, RubiesFundTransferRequest req,
                                   String reference, boolean isRetry) {
-        ResponseEntity<RubiesFundTransferResponse> response =
-                restTemplate.exchange(url, HttpMethod.POST,
-                        new HttpEntity<>(req, authHeaders()),
-                        RubiesFundTransferResponse.class);
-
-        RubiesFundTransferResponse body = response.getBody();
-
-        if (body == null) {
-            throw new RuntimeException("Rubies fund transfer returned null response for ref=" + reference);
-        }
+        RubiesFundTransferResponse body = askToSend(url, req, reference);
+        String code = body.getResponseCode();
 
         // Code 22 = JWT expired. Refresh and retry once — but never on a retry to avoid loops.
-        if (!isRetry && "22".equals(body.getResponseCode())) {
+        // This is the only answer after which we send again: the bank did not take the first one.
+        if (!isRetry && "22".equals(code)) {
             logger.warn("[Rubies] JWT expired (code 22) on fund transfer ref={}. Attempting token refresh.", reference);
             if (tryRefreshToken()) {
                 logger.info("[Rubies] Retrying fund transfer after JWT refresh: ref={}", reference);
@@ -543,10 +550,15 @@ public class RubiesGateway implements PaymentGateway {
             // Refresh failed or not configured — fall through and throw the original error
         }
 
-        if (body.isFailed()) {
+        if (RubiesReply.nothingWasSent(code)) {
             logger.error("[Rubies] Fund transfer FAILED: ref={} code={} msg={}",
-                    reference, body.getResponseCode(), body.getResponseMessage());
-            throw new RuntimeException("Rubies transfer failed [" + body.getResponseCode() + "]: "
+                    reference, code, body.getResponseMessage());
+            throw new RuntimeException("Rubies transfer failed [" + code + "]: " + body.getResponseMessage());
+        }
+        if (!body.isSuccess() && !body.isPending()) {
+            logger.error("[Rubies] Fund transfer UNCLEAR: ref={} code={} msg={} — the money stays held until the bank says",
+                    reference, code, body.getResponseMessage());
+            throw new TransferOutcomeUnknownException("Rubies gave neither a yes nor a no [" + code + "]: "
                     + body.getResponseMessage());
         }
 
@@ -562,6 +574,80 @@ public class RubiesGateway implements PaymentGateway {
                 body.isSuccess() ? "SUCCESS" : "PENDING", reference, sessionId);
 
         return sessionId != null ? sessionId : reference;
+    }
+
+    /**
+     * The HTTP call itself. Once the request may have reached the bank, anything but a readable
+     * answer is "unknown": a dropped line, a timeout, a gateway error page, an empty body.
+     */
+    private RubiesFundTransferResponse askToSend(String url, RubiesFundTransferRequest req, String reference) {
+        HttpEntity<RubiesFundTransferRequest> request = new HttpEntity<>(req, authHeaders());
+        RubiesFundTransferResponse body;
+        try {
+            body = restTemplate.exchange(url, HttpMethod.POST, request, RubiesFundTransferResponse.class).getBody();
+        } catch (HttpClientErrorException e) {
+            throw turnedAway(e, reference);
+        } catch (RuntimeException e) {
+            if (e instanceof ResourceAccessException && neverReachedTheBank(e)) {
+                logger.error("[Rubies] Fund transfer not sent, the bank could not be reached: ref={} error={}",
+                        reference, e.getMessage());
+                throw new RuntimeException("We couldn't reach the bank, so nothing was sent. Please try again.", e);
+            }
+            logger.error("[Rubies] Fund transfer UNKNOWN: ref={} error={} — the money stays held until the bank says",
+                    reference, e.getMessage());
+            throw new TransferOutcomeUnknownException("The bank's answer was lost for ref=" + reference, e);
+        }
+        if (body == null) {
+            logger.error("[Rubies] Fund transfer UNKNOWN: ref={} empty answer — the money stays held until the bank says",
+                    reference);
+            throw new TransferOutcomeUnknownException("The bank's answer was empty for ref=" + reference);
+        }
+        return body;
+    }
+
+    /** HTTP 4xx: the bank did not take the request, unless the status or the code in it leaves a doubt. */
+    private RuntimeException turnedAway(HttpClientErrorException e, String reference) {
+        int http = e.getRawStatusCode();
+        String code = null;
+        String message = null;
+        try {
+            RubiesFundTransferResponse body =
+                    objectMapper.readValue(e.getResponseBodyAsString(), RubiesFundTransferResponse.class);
+            code = body.getResponseCode();
+            message = body.getResponseMessage();
+        } catch (Exception unreadable) {
+            logger.debug("[Rubies] HTTP {} without a readable body: ref={}", http, reference);
+        }
+        // Request timeout, conflict (a duplicate, perhaps of a send that did go out) and "too early".
+        boolean doubt = http == 408 || http == 409 || http == 425 || RubiesReply.mayHaveGone(code);
+        logger.error("[Rubies] Fund transfer {}: ref={} http={} code={} msg={}",
+                doubt ? "UNCLEAR, the money stays held" : "FAILED", reference, http, code, message);
+        if (doubt) {
+            return new TransferOutcomeUnknownException("Rubies answered HTTP " + http + " [" + code + "]: " + message, e);
+        }
+        return new RuntimeException("Rubies transfer failed [" + (code != null ? code : "HTTP " + http) + "]: "
+                + (message != null ? message : "the bank did not accept the request"), e);
+    }
+
+    /**
+     * True when the line was never open, so the bank cannot have seen the request: refused, no route,
+     * no such host, no connection in time, no TLS. An HTTP 401 also arrives as an I/O error here,
+     * because Java cannot replay a streamed body; the bank turned that one away unread.
+     */
+    private static boolean neverReachedTheBank(Throwable e) {
+        for (Throwable c = e; c != null; c = c.getCause() == c ? null : c.getCause()) {
+            if (c instanceof ConnectException || c instanceof UnknownHostException
+                    || c instanceof NoRouteToHostException || c instanceof SSLHandshakeException) {
+                return true;
+            }
+            if (c instanceof SocketTimeoutException) {
+                return c.getMessage() != null && c.getMessage().toLowerCase(Locale.ROOT).contains("connect");
+            }
+            if (c instanceof HttpRetryException r) {
+                return r.responseCode() == 401;
+            }
+        }
+        return false;
     }
 
     /**
@@ -734,34 +820,94 @@ public class RubiesGateway implements PaymentGateway {
         }
     }
 
+    /** SUCCESS, PENDING or FAILED when the bank plainly says so; empty when it does not. */
     @Override
     public Optional<String> fetchTransactionStatus(String providerReference) {
+        return switch (checkTransfer(providerReference).state()) {
+            case PAID -> Optional.of("SUCCESS");
+            case PENDING -> Optional.of("PENDING");
+            case NOT_PAID -> Optional.of("FAILED");
+            case UNCLEAR, NO_ANSWER -> Optional.empty();
+        };
+    }
+
+    @Override
+    public TransferCheck checkTransfer(String reference) {
+        TransferCheck answer = askWhatHappened(reference, false);
+        logger.info("[Rubies] TSQ result: ref={} → {} {}", reference, answer.state(), answer.detail());
+        return answer;
+    }
+
+    private TransferCheck askWhatHappened(String reference, boolean isRetry) {
         String url = baseUrl + "/" + stage() + "/baas-transaction/tsq";
-        RubiesTsqRequest req = new RubiesTsqRequest(providerReference);
-
-        logger.debug("[Rubies] TSQ: ref={}", providerReference);
-
+        RubiesTsqResponse body;
         try {
-            ResponseEntity<RubiesTsqResponse> response =
-                    restTemplate.exchange(url, HttpMethod.POST,
-                            new HttpEntity<>(req, authHeaders()),
-                            RubiesTsqResponse.class);
-
-            RubiesTsqResponse body = response.getBody();
-
-            if (body == null) return Optional.empty();
-
-            String status;
-            if (body.isSuccess())  status = "SUCCESS";
-            else if (body.isPending()) status = "PENDING";
-            else status = "FAILED";
-
-            logger.info("[Rubies] TSQ result: ref={} → {}", providerReference, status);
-            return Optional.of(status);
-
+            body = restTemplate.exchange(url, HttpMethod.POST,
+                    new HttpEntity<>(new RubiesTsqRequest(reference), authHeaders()),
+                    RubiesTsqResponse.class).getBody();
+        } catch (HttpClientErrorException e) {
+            // 401/403/408/429: we could not ask. Any other 4xx is an answer, just not a yes or a no.
+            int http = e.getRawStatusCode();
+            boolean couldNotAsk = http == 401 || http == 403 || http == 408 || http == 429;
+            return couldNotAsk
+                    ? TransferCheck.of(TransferCheck.State.NO_ANSWER, "HTTP " + http)
+                    : new TransferCheck(TransferCheck.State.UNCLEAR, "HTTP " + http, null, null, "HTTP " + http);
         } catch (Exception e) {
-            logger.warn("[Rubies] fetchTransactionStatus exception for ref={}: {}", providerReference, e.getMessage());
-            return Optional.empty();
+            return TransferCheck.of(TransferCheck.State.NO_ANSWER, e.getMessage());
+        }
+        if (body == null) {
+            return TransferCheck.of(TransferCheck.State.NO_ANSWER, "empty answer");
+        }
+        // Our own login expired. That says nothing about the transfer: renew it and ask once more.
+        if (!isRetry && "22".equals(body.getResponseCode()) && tryRefreshToken()) {
+            return askWhatHappened(reference, true);
+        }
+        return read(body);
+    }
+
+    private static TransferCheck read(RubiesTsqResponse body) {
+        String code = body.getResponseCode();
+        TransferCheck.State state;
+        if (body.isPending()) {
+            state = TransferCheck.State.PENDING;
+        } else if (RubiesReply.wasNotPaid(code)) {
+            state = TransferCheck.State.NOT_PAID;
+        } else if (RubiesReply.couldNotLook(code)) {
+            state = TransferCheck.State.NO_ANSWER;
+        } else if (!body.isSuccess()) {
+            state = TransferCheck.State.UNCLEAR;
+        } else {
+            // "00" can also mean "your question was fine", with the transfer's own state beside it.
+            state = stateBeside(body.getTransactionStatus());
+        }
+        return new TransferCheck(state, code, blankToNull(body.getSessionId()), amountOf(body.getAmount()),
+                "[" + code + "] " + body.getResponseMessage() + " / " + body.getTransactionStatus());
+    }
+
+    private static TransferCheck.State stateBeside(String transactionStatus) {
+        String said = transactionStatus == null ? "" : transactionStatus.trim().toUpperCase(Locale.ROOT);
+        if (said.contains("FAIL") || said.contains("DECLIN") || said.contains("REVERS") || said.contains("REJECT")
+                || said.contains("UNSUCCESS") || said.contains("CANCEL") || said.contains("NOT ")) {
+            return TransferCheck.State.UNCLEAR;
+        }
+        if (said.contains("PEND") || said.contains("PROGRESS") || said.contains("PROCESSING")) {
+            return TransferCheck.State.PENDING;
+        }
+        return TransferCheck.State.PAID;
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s.trim();
+    }
+
+    private static BigDecimal amountOf(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(raw.replace(",", "").trim());
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 
@@ -773,7 +919,8 @@ public class RubiesGateway implements PaymentGateway {
      *
      * <ul>
      *   <li>DR + 00  → TRANSFER.SUCCESS  (outbound transfer confirmed)</li>
-     *   <li>DR + !00 → TRANSFER.FAILED   (outbound transfer rejected)</li>
+     *   <li>DR + a code that plainly says "not paid" → TRANSFER.FAILED (outbound transfer rejected)</li>
+     *   <li>DR + anything else → TRANSFER.PENDING (nothing is refunded; we ask the bank)</li>
      *   <li>CR + 00  → CREDIT.RECEIVED   (inbound deposit)</li>
      * </ul>
      */
@@ -785,7 +932,10 @@ public class RubiesGateway implements PaymentGateway {
             String responseCode = payload.getResponseCode() != null ? payload.getResponseCode()               : "";
 
             if ("DR".equals(drCr)) {
-                return "00".equals(responseCode) ? "TRANSFER.SUCCESS" : "TRANSFER.FAILED";
+                if (RubiesReply.done(responseCode)) {
+                    return "TRANSFER.SUCCESS";
+                }
+                return RubiesReply.nothingWasSent(responseCode) ? "TRANSFER.FAILED" : "TRANSFER.PENDING";
             }
             if ("CR".equals(drCr) && "00".equals(responseCode)) {
                 return "CREDIT.RECEIVED";

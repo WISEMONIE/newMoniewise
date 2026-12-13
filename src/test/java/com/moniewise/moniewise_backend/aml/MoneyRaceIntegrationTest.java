@@ -1,6 +1,7 @@
 package com.moniewise.moniewise_backend.aml;
 
 import com.google.firebase.messaging.FirebaseMessaging;
+import com.moniewise.moniewise_backend.config.BudgetLifeCycleManager;
 import com.moniewise.moniewise_backend.dto.request.BudgetRequest;
 import com.moniewise.moniewise_backend.dto.request.EnvelopeRequest;
 import com.moniewise.moniewise_backend.dto.request.P2PTransferRequest;
@@ -10,6 +11,7 @@ import com.moniewise.moniewise_backend.entity.User;
 import com.moniewise.moniewise_backend.entity.Wallet;
 import com.moniewise.moniewise_backend.enums.Role;
 import com.moniewise.moniewise_backend.enums.WalletStatus;
+import com.moniewise.moniewise_backend.repository.EnvelopeRepository;
 import com.moniewise.moniewise_backend.repository.FeeReserveRepository;
 import com.moniewise.moniewise_backend.repository.UserRepository;
 import com.moniewise.moniewise_backend.repository.WalletRepository;
@@ -21,6 +23,8 @@ import com.moniewise.moniewise_backend.service.WalletService;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -45,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Money moved by several requests at the same moment. Nothing may be spent twice, lost or made up.
@@ -61,6 +66,8 @@ class MoneyRaceIntegrationTest {
     @Autowired private BudgetService budgets;
     @Autowired private EnvelopeService envelopes;
     @Autowired private SystemConfigService config;
+    @Autowired private BudgetLifeCycleManager lifecycle;
+    @Autowired private EnvelopeRepository envelopeRecords;
     @Autowired private FeeReserveRepository reserves;
     @Autowired private UserRepository users;
     @Autowired private WalletRepository wallets;
@@ -169,6 +176,126 @@ class MoneyRaceIntegrationTest {
         assertMoney("340", jdbc.queryForObject("select balance from fee_reserves where user_id=?", BigDecimal.class, u.getId()));
     }
 
+    /** The money on its way out must not also go back to the wallet. */
+    @ParameterizedTest(name = "to a friend: {0}")
+    @ValueSource(booleans = {true, false})
+    void deletingABudgetDuringASendPaysBackOnlyWhatIsLeft(boolean toAFriend) throws Exception {
+        User u = person("20000");
+        User friend = person("0");
+        Long id = envelope(u, "monthly", 30);
+        whileItIsBeingSaved(() -> spend(toAFriend, id, u, friend, "3000"),
+                () -> budgets.deleteBudget(budgetOf(id), u.getEmail()));
+        assertMoney("17000", balance(u));
+        assertMoney(toAFriend ? "3000" : "0", balance(friend));
+        assertMoney("0", money(id, "total_remaining_amount"));
+    }
+
+    @ParameterizedTest(name = "to a friend: {0}")
+    @ValueSource(booleans = {true, false})
+    void aBudgetEndingDuringASendPaysBackOnlyWhatIsLeft(boolean toAFriend) throws Exception {
+        User u = person("20000");
+        User friend = person("0");
+        Long id = envelope(u, "monthly", 30);
+        whileItIsBeingSaved(() -> spend(toAFriend, id, u, friend, "3000"), () -> {
+            jdbc.update("update budgets set end_date = ? where id = ?", LocalDate.now().minusDays(1), budgetOf(id));
+            lifecycle.processBudgets();
+        });
+        assertEquals("COMPLETED", statusOf(id));
+        assertMoney("17000", balance(u));
+        assertMoney(toAFriend ? "3000" : "0", balance(friend));
+    }
+
+    /** The send arrives second: the budget is gone, so nothing leaves. */
+    @ParameterizedTest(name = "to a friend: {0}")
+    @ValueSource(booleans = {true, false})
+    void aSendDuringADeletionIsRefused(boolean toAFriend) throws Exception {
+        User u = person("20000");
+        User friend = person("0");
+        Long id = envelope(u, "monthly", 30);
+        whileItIsBeingSaved(() -> budgets.deleteBudget(budgetOf(id), u.getEmail()), () -> {
+            try {
+                spend(toAFriend, id, u, friend, "3000");
+            } catch (RuntimeException expected) {
+                // checked below through the balances
+            }
+        });
+        assertMoney("20000", balance(u));
+        assertMoney("0", balance(friend));
+        assertMoney("0", money(id, "held_amount"));
+    }
+
+    /** The morning release opens a new pocket. It must not put back money that just left. */
+    @ParameterizedTest(name = "to a friend: {0}")
+    @ValueSource(booleans = {true, false})
+    void aReleaseDuringASendDoesNotUndoIt(boolean toAFriend) throws Exception {
+        User u = person("20000");
+        User friend = person("0");
+        Long id = envelope(u, "daily", 10);
+        jdbc.update("update budgets set start_date = ? where id = ?", LocalDate.now().minusDays(2), budgetOf(id));
+        jdbc.update("update envelopes set created_at = ?, last_disbursed_at = ? where id = ?",
+                LocalDateTime.now().minusDays(2), LocalDateTime.now().minusDays(1), id);
+        whileItIsBeingSaved(() -> spend(toAFriend, id, u, friend, "500"), () -> {
+            jdbc.update("delete from scheduled_tasks where envelope_id = ?", id);
+            jdbc.update("insert into scheduled_tasks (envelope_id, task_type, trigger_time, created_at, status, retry_count)"
+                    + " values (?, 'DISBURSEMENT', ?, ?, 'PENDING', 0)", id, LocalDateTime.now().minusMinutes(1), LocalDateTime.now());
+            long until = System.currentTimeMillis() + 20_000;
+            do {
+                lifecycle.processScheduledTasks();
+            } while (releases(id) == 0 && System.currentTimeMillis() < until);
+        });
+        assertEquals(1, releases(id), "the pocket opened");
+        assertMoney(toAFriend ? "9500" : "10000", money(id, "total_remaining_amount"));
+        assertMoney(toAFriend ? "0" : "500", money(id, "held_amount"));
+        assertMoney(toAFriend ? "500" : "0", balance(friend));
+    }
+
+    /** The app asks what is left right after a send. Answering must not write old amounts back. */
+    @ParameterizedTest(name = "to a friend: {0}")
+    @ValueSource(booleans = {true, false})
+    void lookingAtAnEnvelopeDuringASendDoesNotUndoIt(boolean toAFriend) {
+        User u = person("20000");
+        User friend = person("0");
+        Long id = envelope(u, "monthly", 30);
+        tx.executeWithoutResult(s -> {
+            envelopeRecords.findById(id).orElseThrow();
+            change(() -> spend(toAFriend, id, u, friend, "3000"));
+            envelopes.getRemainingLimit(id, u.getEmail());
+        });
+        assertMoney(toAFriend ? "7000" : "10000", money(id, "total_remaining_amount"));
+        assertMoney(toAFriend ? "0" : "3000", money(id, "held_amount"));
+        assertMoney(toAFriend ? "3000" : "0", balance(friend));
+    }
+
+    /** A clash with another request must not lock the customer's money away in a failed budget. */
+    @Test
+    void aBudgetThatCouldNotEndNowEndsNextTime() throws Exception {
+        User u = person("20000");
+        Long id = envelope(u, "monthly", 30);
+        Long budget = budgetOf(id);
+        jdbc.update("update budgets set end_date = ? where id = ?", LocalDate.now().minusDays(1), budget);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // Takes what the ending budget needs, in the opposite order, and is the last to give up.
+            Future<?> other = pool.submit(() -> tx.executeWithoutResult(s -> {
+                jdbc.execute("set local deadlock_timeout = '20s'");
+                jdbc.queryForList("select id from wallets where user_id = ? for update", u.getId());
+                Future<?> ending = pool.submit(lifecycle::processBudgets);
+                waitUntilBlocked(ending);
+                jdbc.queryForList("select id from budgets where id = ? for update", budget);
+                assertEquals("ACTIVE", statusOf(id), "left as it was");
+            }));
+            other.get(60, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+        long until = System.currentTimeMillis() + 20_000;
+        while (!"COMPLETED".equals(statusOf(id)) && System.currentTimeMillis() < until) {
+            lifecycle.processBudgets();
+        }
+        assertEquals("COMPLETED", statusOf(id));
+        assertMoney("20000", balance(u));
+    }
+
     /** A wallet read earlier in the same request must not hide a change made by another one. */
     @Test
     void aLockedReadShowsTheCommittedBalance() {
@@ -240,6 +367,111 @@ class MoneyRaceIntegrationTest {
         }
         pool.shutdown();
         return ok;
+    }
+
+    /** {@code second} starts when {@code first} has done its work but not saved it yet. */
+    private void whileItIsBeingSaved(Runnable first, Runnable second) throws Exception {
+        CountDownLatch done = new CountDownLatch(1);
+        CountDownLatch save = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> a = pool.submit(() -> tx.executeWithoutResult(s -> {
+                try {
+                    first.run();
+                } finally {
+                    done.countDown();
+                }
+                waitFor(save);
+            }));
+            waitFor(done);
+            Future<?> b = pool.submit(second);
+            waitUntilBlocked(b);
+            save.countDown();
+            a.get(60, TimeUnit.SECONDS);
+            b.get(60, TimeUnit.SECONDS);
+        } finally {
+            save.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private static void waitFor(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(60, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Until the database shows somebody waiting for a record another request holds. */
+    private void waitUntilBlocked(Future<?> job) {
+        long until = System.currentTimeMillis() + 20_000;
+        while (!job.isDone() && System.currentTimeMillis() < until) {
+            Integer waiting = jdbc.queryForObject(
+                    "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+                    Integer.class);
+            if (waiting != null && waiting > 0) {
+                return;
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    /** To a friend the money leaves at once. For a bank transfer, airtime or data it is held first. */
+    private void spend(boolean toAFriend, Long envelopeId, User from, User friend, String amount) {
+        if (!toAFriend) {
+            envelopes.holdEnvelopeForVas(envelopeId, from.getEmail(), new BigDecimal(amount));
+            return;
+        }
+        P2PTransferRequest p = new P2PTransferRequest();
+        p.setSourceEnvelopeId(envelopeId);
+        p.setRecipientIdentity(friend.getEmail());
+        p.setAmount(new BigDecimal(amount));
+        p.setTransactionPin("1234");
+        envelopes.transferToMonieWiseUser(p, from.getEmail());
+    }
+
+    /** A running budget of 10,000 with one envelope. */
+    private Long envelope(User u, String type, int days) {
+        config.set(SystemConfigService.BUDGET_CREATION_FEE, "0", "race test");
+        EnvelopeRequest food = new EnvelopeRequest();
+        food.setName("Food");
+        food.setPercentage(new BigDecimal("100"));
+        Map<String, Object> plan = new HashMap<>(Map.of("category", "Food", "type", type, "limit", 10000 / ("daily".equals(type) ? days : 1)));
+        if ("daily".equals(type)) {
+            plan.put("disbursementTime", "00:00");
+        }
+        food.setConditions(plan);
+        BudgetRequest r = new BudgetRequest();
+        r.setName("December");
+        r.setTotalAmount(new BigDecimal("10000"));
+        r.setStartDate(LocalDate.now());
+        r.setEndDate(LocalDate.now().plusDays(days - 1));
+        r.setEnvelopes(List.of(food));
+        r.setTermsAccepted(true);
+        budgets.createBudget(r, u.getEmail());
+        return jdbc.queryForObject("select e.id from envelopes e join budgets b on b.id=e.budget_id where b.user_id=?", Long.class, u.getId());
+    }
+
+    private Long budgetOf(Long envelopeId) {
+        return jdbc.queryForObject("select budget_id from envelopes where id=?", Long.class, envelopeId);
+    }
+
+    private String statusOf(Long envelopeId) {
+        return jdbc.queryForObject("select b.status from budgets b join envelopes e on e.budget_id=b.id where e.id=?", String.class, envelopeId);
+    }
+
+    private BigDecimal money(Long envelopeId, String column) {
+        return jdbc.queryForObject("select coalesce(" + column + ", 0) from envelopes where id=?", BigDecimal.class, envelopeId);
+    }
+
+    private int releases(Long envelopeId) {
+        return jdbc.queryForObject("select count(*) from transaction_logs where source_envelope_id=? and reference like 'AUTO-%'",
+                Integer.class, envelopeId);
     }
 
     private void send(User from, User to, String amount) {

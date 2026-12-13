@@ -14,6 +14,7 @@ import com.moniewise.moniewise_backend.enums.TransactionType;
 import com.moniewise.moniewise_backend.exception.EntityNotFoundException;
 import com.moniewise.moniewise_backend.psp.PaymentGateway;
 import com.moniewise.moniewise_backend.psp.PaymentGatewayResolver;
+import com.moniewise.moniewise_backend.psp.TransferOutcomeUnknownException;
 import com.moniewise.moniewise_backend.psp.rubies.RubiesGateway;
 import com.moniewise.moniewise_backend.repository.*;
 import org.slf4j.Logger;
@@ -28,6 +29,7 @@ import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -44,6 +46,20 @@ public class SavingsService {
         if (outflowGuard != null) {
             outflowGuard.authorize(userId, amount, channel);
         }
+    }
+
+    private TransferOnceService transferOnce;
+    private ProcessingTransferRecoveryScheduler transferFollowUps;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setTransferOnce(TransferOnceService transferOnce) {
+        this.transferOnce = transferOnce;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setTransferFollowUps(
+            @org.springframework.context.annotation.Lazy ProcessingTransferRecoveryScheduler transferFollowUps) {
+        this.transferFollowUps = transferFollowUps;
     }
 
     private static final Logger logger = LoggerFactory.getLogger(SavingsService.class);
@@ -594,13 +610,14 @@ public class SavingsService {
      *   1. short transaction: checks, take the amount out of the pot, PENDING log;
      *   2. bank call, outside any transaction;
      *   3. short transaction: settle (COMPLETED) or put the money back (FAILED).
-     * Internal-only transfers need no bank and finish in step 1.
+     * Internal-only transfers need no bank and finish in step 1. When the bank's answer is lost the
+     * money stays taken until {@link ProcessingTransferRecoveryScheduler} knows what happened.
      */
-    public SavingsGoal transferSavingsToUser(Long userId, Long savingsGoalId,
-                                             SavingsP2PTransferRequest request) {
+    public SentFromSavings transferSavingsToUser(Long userId, Long savingsGoalId,
+                                                 SavingsP2PTransferRequest request) {
         Object started = savingsTx().execute(status -> startSavingsP2P(userId, savingsGoalId, request));
         if (started instanceof SavingsGoal done) {
-            return done; // internal transfer, already complete
+            return new SentFromSavings(done, false); // internal transfer, already complete
         }
         PendingSavingsP2P pending = (PendingSavingsP2P) started;
 
@@ -621,8 +638,13 @@ public class SavingsService {
                     pending.reference(),
                     "Wisemonie P2P (savings): " + pending.senderName() + " to " + pending.recipientName()
             );
+        } catch (TransferOutcomeUnknownException unknown) {
+            logger.error("[P2P-SAVINGS-RUBIES] The bank's answer was lost, the money stays held: ref={} cause={}",
+                    pending.reference(), unknown.getMessage());
+            transferFollowUps.scheduleImmediateRecovery(pending.pendingLogRef(), null);
+            return new SentFromSavings(pending.pot(), true);
         } catch (RuntimeException ex) {
-            savingsTx().executeWithoutResult(status -> failSavingsP2P(pending, ex));
+            savingsTx().executeWithoutResult(status -> failSavingsP2P(pending, ex.getMessage()));
             // Sanitise Rubies float-related errors — don't expose internal float state to users.
             String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
             if (rawCause.contains("insufficient float")
@@ -635,23 +657,80 @@ public class SavingsService {
         }
 
         logger.info("[P2P-SAVINGS-RUBIES] Transfer accepted: ref={} sessionId={}", pending.reference(), providerReference);
-        SavingsGoal saved = savingsTx().execute(status -> completeSavingsP2P(pending, providerReference));
+        SavingsGoal saved;
+        try {
+            saved = savingsTx().execute(status -> completeSavingsP2P(pending, providerReference));
+        } catch (RuntimeException ours) {
+            // The bank has paid, so this is our problem and never a refund. The follow-up finishes it.
+            logger.error("[P2P-SAVINGS-RUBIES] Sent, but the result was not saved: ref={} sessionId={}",
+                    pending.reference(), providerReference, ours);
+            transferFollowUps.scheduleImmediateRecovery(pending.pendingLogRef(), null);
+            return new SentFromSavings(pending.pot(), true);
+        }
         try {
             beneficiaryService.addBeneficiary(pending.senderId(), pending.recipientEmail(), pending.recipientName());
         } catch (Exception e) {
             // Beneficiary bookkeeping must never fail the transfer.
         }
-        return saved;
+        return new SentFromSavings(saved, false);
     }
 
-    /** What steps 2 and 3 need from step 1. Plain values only, no database objects. */
-    record PendingSavingsP2P(Long senderId, Long recipientId, String recipientEmail, Long goalId,
+    /** @param processing true when we do not know yet whether the bank paid; the money is held until we do */
+    public record SentFromSavings(SavingsGoal pot, boolean processing) {
+    }
+
+    /**
+     * What steps 2 and 3 need from step 1. Plain values only, no database objects. The one exception is
+     * {@code pot}: how it looked after step 1, to show to the sender and never to save.
+     */
+    record PendingSavingsP2P(Long logId, Long senderId, Long recipientId, String recipientEmail, Long goalId,
                              String goalName, BigDecimal amount, BigDecimal remaining,
                              SavingsStatus statusBefore, String reference,
                              String senderWalletRef, String recipientWalletRef,
                              String senderName, String recipientName, String description,
-                             LocalDateTime createdAt) {
-        String pendingLogRef() { return "P2P-RB-SV-DB-" + reference; }
+                             LocalDateTime createdAt, SavingsGoal pot) {
+        static final String LOG_PREFIX = "P2P-RB-SV-DB-";
+
+        String pendingLogRef() { return LOG_PREFIX + reference; }
+    }
+
+    /**
+     * The bank's answer came late: finish a transfer to a friend that was left open. The sender is told,
+     * because they last saw "processing". Does nothing when it was finished in the meantime.
+     */
+    @Transactional
+    public void settleLateSavingsP2P(Long logId, boolean paid, String providerReference, String reason) {
+        TransactionLog debit = transactionLogRepository.findByIdForUpdate(logId).orElseThrow();
+        if (debit.getStatus() != TransactionStatus.PENDING) {
+            return;
+        }
+        if (debit.getSavingsGoalId() == null) {
+            // Written by a version that did not note the pot. An admin was told by the watch for these.
+            logger.error("[P2P-SAVINGS-RUBIES] {} is {} but does not say which pot it came from; close it by hand",
+                    debit.getReference(), paid ? "paid" : "not paid");
+            return;
+        }
+        SavingsGoal goal = savingsGoalRepository.findById(debit.getSavingsGoalId())
+                .orElseThrow(() -> new EntityNotFoundException("Savings goal not found"));
+        PendingSavingsP2P p = new PendingSavingsP2P(
+                debit.getId(), debit.getUserId(), debit.getCounterpartyUserId(), null, goal.getId(), goal.getName(),
+                debit.getAmount().abs(), goal.getCurrentBalance() != null ? goal.getCurrentBalance() : BigDecimal.ZERO,
+                SavingsStatus.MATURED, // only a matured pot can send
+                debit.getReference().substring(PendingSavingsP2P.LOG_PREFIX.length()), null, null,
+                walletService.resolveDisplayNameByUserId(debit.getUserId()),
+                walletService.resolveDisplayNameByUserId(debit.getCounterpartyUserId()),
+                debit.getDescription(), debit.getCreatedAt(), null);
+        if (paid) {
+            completeSavingsP2P(p, providerReference); // tells the sender itself
+            return;
+        }
+        failSavingsP2P(p, reason);
+        notificationService.sendNotification(
+                p.senderId().toString(),
+                String.format("Your transfer of ₦%,.2f to %s didn't go through. The money is back in your savings '%s'.",
+                        p.amount(), p.recipientName(), p.goalName()),
+                NotificationType.EXTERNAL_TRANSFER,
+                null, null, "VIEW_SAVINGS", "/savings/" + p.goalId());
     }
 
     /** Step 1. Returns the saved goal when no bank call is needed, else the pending transfer. */
@@ -660,6 +739,9 @@ public class SavingsService {
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Amount must be positive");
         }
+
+        TransferOnceService.Claim claim = transferOnce.claim(userId, new TransferOnceService.Intent(
+                "SAVINGS_TO_FRIEND", savingsGoalId, amount, request.getRecipientIdentity()));
 
         User sender = userRepository.findById(userId)
                 .orElseThrow(() -> new EntityNotFoundException("User not found"));
@@ -729,30 +811,32 @@ public class SavingsService {
         if (providerBackedP2p) {
             Wallet senderWallet    = walletService.getWalletByUserId(sender.getId());
             Wallet recipientWallet = walletService.getWalletByUserId(recipient.getId());
-            PendingSavingsP2P pending = new PendingSavingsP2P(
-                    sender.getId(), recipient.getId(), recipient.getEmail(), goal.getId(), goal.getName(),
-                    amount, remaining, statusBefore,
-                    "P2P-RB-SV-" + sender.getId() + "-" + System.currentTimeMillis(),
-                    senderWallet.getProviderWalletRef(), recipientWallet.getProviderWalletRef(),
-                    senderName, recipientName, description, now);
-            transactionLogRepository.save(TransactionLog.builder()
+            String reference = "P2P-RB-SV-" + sender.getId() + "-" + System.currentTimeMillis();
+            TransactionLog debit = transactionLogRepository.save(TransactionLog.builder()
                     .userId(sender.getId())
                     .counterpartyUserId(recipient.getId())
+                    .savingsGoalId(goal.getId())
                     .amount(amount.negate())
                     .fee(BigDecimal.ZERO)
                     .transactionType(TransactionType.SAVINGS_WITHDRAWAL)
                     .status(TransactionStatus.PENDING)
-                    .reference(pending.pendingLogRef())
+                    .reference(PendingSavingsP2P.LOG_PREFIX + reference)
                     .providerName(RubiesGateway.PROVIDER_NAME)
                     .description(description)
                     .createdAt(now)
                     .build());
-            return pending;
+            transferOnce.link(claim, debit.getId());
+            return new PendingSavingsP2P(
+                    debit.getId(), sender.getId(), recipient.getId(), recipient.getEmail(), goal.getId(), goal.getName(),
+                    amount, remaining, statusBefore, reference,
+                    senderWallet.getProviderWalletRef(), recipientWallet.getProviderWalletRef(),
+                    senderName, recipientName, description, now, saved);
         }
 
         String baseRef = recipient.getId() + "-" + System.currentTimeMillis();
-        writeSavingsP2PLogs(sender.getId(), recipient.getId(), amount, "P2P-SV-DB-" + baseRef, "P2P-SV-CR-" + baseRef,
-                null, null, description, senderName, now, true);
+        TransactionLog sent = writeSavingsP2PLogs(sender.getId(), recipient.getId(), amount,
+                "P2P-SV-DB-" + baseRef, "P2P-SV-CR-" + baseRef, null, null, description, senderName, now, true);
+        transferOnce.link(claim, sent.getId());
         notifySavingsP2P(sender.getId(), recipient.getId(), goal.getId(), goal.getName(), amount, remaining,
                 senderName, recipientName, false);
         try {
@@ -767,7 +851,7 @@ public class SavingsService {
 
     /** Step 3, bank accepted: settle the logs and tell the sender. */
     SavingsGoal completeSavingsP2P(PendingSavingsP2P p, String providerReference) {
-        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.pendingLogRef())
+        TransactionLog debit = transactionLogRepository.findByIdForUpdate(p.logId())
                 .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.pendingLogRef()));
         SavingsGoal goal = savingsGoalRepository.findById(p.goalId())
                 .orElseThrow(() -> new EntityNotFoundException("Savings goal not found"));
@@ -776,7 +860,7 @@ public class SavingsService {
         }
         // Same references as before the split, now that the bank's session id is known.
         String baseRef = providerReference != null && !providerReference.isBlank()
-                ? providerReference : p.recipientId() + "-" + System.currentTimeMillis();
+                ? providerReference : p.reference();
         debit.setStatus(TransactionStatus.COMPLETED);
         debit.setReference("P2P-RB-SV-DB-" + baseRef);
         debit.setProviderReference(providerReference);
@@ -794,9 +878,10 @@ public class SavingsService {
     }
 
     /** Step 3, bank refused: put the money back in the pot and mark the log FAILED. */
-    void failSavingsP2P(PendingSavingsP2P p, RuntimeException cause) {
-        TransactionLog debit = transactionLogRepository.findByReferenceForUpdate(p.pendingLogRef()).orElse(null);
-        if (debit != null && debit.getStatus() != TransactionStatus.PENDING) {
+    void failSavingsP2P(PendingSavingsP2P p, String reason) {
+        TransactionLog debit = transactionLogRepository.findByIdForUpdate(p.logId())
+                .orElseThrow(() -> new IllegalStateException("Pending transfer log missing: " + p.pendingLogRef()));
+        if (debit.getStatus() != TransactionStatus.PENDING) {
             return; // already settled; never refund twice
         }
         SavingsGoal goal = savingsGoalRepository.findByIdForUpdate(p.goalId())
@@ -807,23 +892,23 @@ public class SavingsService {
             goal.setStatus(p.statusBefore()); // the pot closed only because of this transfer
         }
         savingsGoalRepository.save(goal);
-        if (debit != null) {
-            debit.setStatus(TransactionStatus.FAILED);
-            debit.setDescription(p.description() + " | Failed, returned to savings");
-            transactionLogRepository.save(debit);
-        }
+        debit.setStatus(TransactionStatus.FAILED);
+        debit.setDescription(p.description() + " | Failed, returned to savings");
+        transactionLogRepository.save(debit);
         savingsCacheService.evictUserSavingsCachesAfterCommit(p.senderId());
-        logger.warn("[P2P-SAVINGS-RUBIES] Bank refused ₦{} from goal {}; returned to the pot. cause={}",
-                p.amount(), p.goalId(), cause.getMessage());
+        logger.warn("[P2P-SAVINGS-RUBIES] Not paid, ₦{} returned to goal {}. reason={}",
+                p.amount(), p.goalId(), reason);
     }
 
-    private void writeSavingsP2PLogs(Long senderId, Long recipientId, BigDecimal amount,
-                                     String debitRef, String creditRef,
-                                     String providerName, String providerReference,
-                                     String description, String senderName, LocalDateTime now,
-                                     boolean includeDebit) {
+    /** Returns the sender's row, or null when it was not asked for. */
+    private TransactionLog writeSavingsP2PLogs(Long senderId, Long recipientId, BigDecimal amount,
+                                               String debitRef, String creditRef,
+                                               String providerName, String providerReference,
+                                               String description, String senderName, LocalDateTime now,
+                                               boolean includeDebit) {
+        TransactionLog debit = null;
         if (includeDebit) {
-            transactionLogRepository.save(TransactionLog.builder()
+            debit = transactionLogRepository.save(TransactionLog.builder()
                     .userId(senderId)
                     .counterpartyUserId(recipientId)
                     .amount(amount.negate())
@@ -850,6 +935,7 @@ public class SavingsService {
                 .description("Received from " + senderName)
                 .createdAt(now)
                 .build());
+        return debit;
     }
 
     private void notifySavingsP2P(Long senderId, Long recipientId, Long goalId, String goalName,
@@ -918,79 +1004,121 @@ public class SavingsService {
      * Send money from a MATURED savings pot straight to an external bank account.
      *
      * <p>This deliberately does NOT touch the envelope external-transfer rail.
-     * Instead it composes existing, tested pieces: it debits the pot, credits the
-     * user's wallet (the pot's funds physically live there), then hands off to
-     * {@link WalletService#processWithdrawal} — which already verifies the PIN,
+     * The money goes through the wallet (the pot's funds physically live there) and
+     * {@link WalletService#processWithdrawal} does the rest: it verifies the PIN,
      * re-verifies the destination account name with the bank, quotes fees, and
-     * runs the proven settlement/reversal lifecycle. So no new async/webhook code
-     * exists here and nothing that already works is modified.
+     * runs the proven settlement/reversal lifecycle.
      *
-     * <p>Safety: everything runs in one transaction. If the withdrawal throws
-     * (bad account, insufficient fee balance, provider reject) the whole thing
-     * rolls back and the pot is restored. If it later fails at the provider
-     * webhook, the existing withdrawal reversal returns the funds to the wallet —
-     * never lost. Matured-only; partial allowed; the pot flips to WITHDRAWN when
-     * emptied. {@code request} is the same WithdrawalRequest the wallet endpoint
-     * uses (amount + inline destination bank + PIN).
+     * <p>Safety: the pot and the wallet change in the same short transaction that writes
+     * the withdrawal down, and the bank is asked after it. If the bank refuses at once the
+     * money goes back into the pot. If it fails later, the existing withdrawal reversal
+     * returns the funds to the wallet — never lost. Do not wrap this in a transaction:
+     * one that fails at the end would put the money back after the bank had paid.
+     *
+     * <p>Matured-only; partial allowed; the pot flips to WITHDRAWN when emptied.
+     * {@code request} is the same WithdrawalRequest the wallet endpoint uses
+     * (amount + inline destination bank + PIN).
      */
-    @Transactional(rollbackFor = Exception.class)
-    public SavingsGoal transferSavingsToBank(Long userId, Long savingsGoalId, WithdrawalRequest request) {
+    public SentFromSavings transferSavingsToBank(Long userId, Long savingsGoalId, WithdrawalRequest request) {
         BigDecimal amount = request.getAmount();
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Amount must be positive");
         }
 
-        SavingsGoal goal = savingsGoalRepository.findByIdForUpdate(savingsGoalId)
-                .orElseThrow(() -> new EntityNotFoundException("Savings goal not found"));
-
-        if (!goal.getUser().getId().equals(userId)) {
-            throw new SecurityException("You do not have permission to withdraw this savings goal.");
-        }
-        if (goal.getStatus() != SavingsStatus.MATURED) {
-            throw new IllegalStateException(
-                    "Only matured savings can be sent to a bank. Current status: " + goal.getStatus());
-        }
-
-        BigDecimal principal = goal.getCurrentBalance() != null ? goal.getCurrentBalance() : BigDecimal.ZERO;
-        BigDecimal interest  = goal.getAccruedInterest() != null ? goal.getAccruedInterest() : BigDecimal.ZERO;
-        BigDecimal available = principal.add(interest);
-
         BigDecimal flatFee = savingsBankTransferFee(amount);
         BigDecimal nipFee  = markupCalculatorService.calculateNipFee(amount);
         BigDecimal revenue = flatFee.subtract(nipFee).max(BigDecimal.ZERO);
-        BigDecimal totalFromPot = amount.add(flatFee);
 
-        if (totalFromPot.compareTo(available) > 0) {
-            BigDecimal maxSendable = available.subtract(flatFee).max(BigDecimal.ZERO);
-            throw new IllegalStateException(
-                    String.format("Insufficient funds. Transfer fee ₦%,.2f · Max sendable ₦%,.2f",
-                            flatFee, maxSendable));
-        }
-
-        // 1) Debit the pot: transfer amount + flat fee. Interest folds into the
-        //    balance on the first exit; emptying the pot closes it.
-        BigDecimal remaining = available.subtract(totalFromPot);
-        goal.setAccruedInterest(BigDecimal.ZERO);
-        goal.setCurrentBalance(remaining);
-        if (remaining.compareTo(BigDecimal.ZERO) == 0) {
-            goal.setStatus(SavingsStatus.WITHDRAWN);
-        }
-        savingsGoalRepository.save(goal);
-        savingsCacheService.evictUserSavingsCachesAfterCommit(userId);
-
-        // 2) Credit the wallet with amount + flatFee so processWithdrawal can debit
-        //    the exact totalDebit (amount + nipFee + revenue) without shortfall.
-        walletService.fundWallet(userId, totalFromPot,
-                "Savings withdrawal to bank: " + goal.getName(), true);
-
-        // 3) Hand off to the tested wallet withdrawal with the savings-specific fees.
-        //    revenue goes to Moniewise; nipFee is auto-deducted by Rubies.
-        walletService.processWithdrawal(userId, request, revenue, nipFee);
+        // revenue goes to Moniewise; nipFee is auto-deducted by Rubies.
+        PotMoney money = new PotMoney(userId, savingsGoalId, amount, flatFee);
+        Withdrawal sent = walletService.processWithdrawal(userId, request, revenue, nipFee, money);
 
         logger.info("User {} sent ₦{} (fee ₦{}) from savings goal {} ({}) to external bank {} / {}",
-                userId, amount, flatFee, savingsGoalId, goal.getName(),
+                userId, amount, flatFee, savingsGoalId, money.pot.getName(),
                 request.getBankCode(), request.getAccountNumber());
-        return goal;
+        return new SentFromSavings(money.pot, WalletService.isUnanswered(sent));
+    }
+
+    /** A matured pot that pays for a bank transfer: the amount and the flat fee. */
+    private final class PotMoney implements WalletService.MoneySource {
+        private final Long userId;
+        private final Long goalId;
+        private final BigDecimal flatFee;
+        private final BigDecimal total;
+        /** How the pot looked after the money left it, to show to the customer. */
+        private SavingsGoal pot;
+
+        PotMoney(Long userId, Long goalId, BigDecimal amount, BigDecimal flatFee) {
+            this.userId = userId;
+            this.goalId = goalId;
+            this.flatFee = flatFee;
+            this.total = amount.add(flatFee);
+        }
+
+        @Override
+        public Long id() {
+            return goalId;
+        }
+
+        @Override
+        public void check() {
+            savingsTx().executeWithoutResult(status -> whatIsLeftOf(savingsGoalRepository.findById(goalId)));
+        }
+
+        @Override
+        public void moveToWallet() {
+            Optional<SavingsGoal> locked = savingsGoalRepository.findByIdForUpdate(goalId);
+            BigDecimal remaining = whatIsLeftOf(locked);
+            SavingsGoal goal = locked.orElseThrow();
+            // Interest folds into the balance on the first exit; emptying the pot closes it.
+            goal.setAccruedInterest(BigDecimal.ZERO);
+            goal.setCurrentBalance(remaining);
+            if (remaining.compareTo(BigDecimal.ZERO) == 0) {
+                goal.setStatus(SavingsStatus.WITHDRAWN);
+            }
+            pot = savingsGoalRepository.save(goal);
+            savingsCacheService.evictUserSavingsCachesAfterCommit(userId);
+            walletService.fundWallet(userId, total, "Savings withdrawal to bank: " + goal.getName(), true);
+        }
+
+        @Override
+        public void lock() {
+            savingsGoalRepository.findByIdForUpdate(goalId);
+        }
+
+        @Override
+        public void takeBack() {
+            walletService.debitWalletForWithdrawal(userId, total, "return this money to your savings");
+            SavingsGoal goal = savingsGoalRepository.findByIdForUpdate(goalId).orElseThrow();
+            goal.setCurrentBalance(goal.getCurrentBalance().add(total));
+            if (goal.getStatus() == SavingsStatus.WITHDRAWN) {
+                goal.setStatus(SavingsStatus.MATURED); // the pot closed only because of this transfer
+            }
+            savingsGoalRepository.save(goal);
+            savingsCacheService.evictUserSavingsCachesAfterCommit(userId);
+        }
+
+        /** Throws when the pot cannot pay, else what stays in it. */
+        private BigDecimal whatIsLeftOf(Optional<SavingsGoal> found) {
+            SavingsGoal goal = found.orElseThrow(() -> new EntityNotFoundException("Savings goal not found"));
+            if (!goal.getUser().getId().equals(userId)) {
+                throw new SecurityException("You do not have permission to withdraw this savings goal.");
+            }
+            if (goal.getStatus() != SavingsStatus.MATURED) {
+                throw new IllegalStateException(
+                        "Only matured savings can be sent to a bank. Current status: " + goal.getStatus());
+            }
+            BigDecimal principal = goal.getCurrentBalance() != null ? goal.getCurrentBalance() : BigDecimal.ZERO;
+            BigDecimal interest  = goal.getAccruedInterest() != null ? goal.getAccruedInterest() : BigDecimal.ZERO;
+            BigDecimal available = principal.add(interest);
+            if (total.compareTo(available) > 0) {
+                BigDecimal maxSendable = available.subtract(flatFee).max(BigDecimal.ZERO);
+                throw new IllegalStateException(
+                        String.format("Insufficient funds. Transfer fee ₦%,.2f · Max sendable ₦%,.2f",
+                                flatFee, maxSendable));
+            }
+            return available.subtract(total);
+        }
     }
 
     public static BigDecimal savingsBankTransferFee(BigDecimal amount) {

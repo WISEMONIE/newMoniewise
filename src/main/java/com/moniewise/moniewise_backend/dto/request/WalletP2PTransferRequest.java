@@ -1,6 +1,7 @@
 package com.moniewise.moniewise_backend.dto.request;
 
 import lombok.Data;
+import lombok.ToString;
 
 import javax.validation.constraints.DecimalMin;
 import javax.validation.constraints.NotBlank;
@@ -20,5 +21,6 @@ public class WalletP2PTransferRequest {
     private String note;
 
     @NotBlank(message = "Transaction PIN is required")
+    @ToString.Exclude // never in a log
     private String transactionPin;
 }

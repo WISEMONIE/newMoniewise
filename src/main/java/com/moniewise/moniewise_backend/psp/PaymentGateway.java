@@ -70,6 +70,19 @@ public interface PaymentGateway {
     }
 
     /**
+     * Asks the bank what happened to one transfer, by the bank's reference or by the one we sent.
+     * Only {@link TransferCheck.State#NOT_PAID} allows a refund.
+     */
+    default TransferCheck checkTransfer(String reference) {
+        return fetchTransactionStatus(reference).map(status -> switch (status) {
+            case "SUCCESS" -> TransferCheck.of(TransferCheck.State.PAID, status);
+            case "PENDING" -> TransferCheck.of(TransferCheck.State.PENDING, status);
+            case "FAILED" -> TransferCheck.of(TransferCheck.State.NOT_PAID, status);
+            default -> TransferCheck.of(TransferCheck.State.UNCLEAR, status);
+        }).orElseGet(() -> TransferCheck.of(TransferCheck.State.NO_ANSWER));
+    }
+
+    /**
      * Initiates an outbound NIP transfer with full sender + recipient context.
      *
      * <p>Rubies requires the sender's account number ({@code debitAccountNumber})
@@ -86,6 +99,8 @@ public interface PaymentGateway {
      * @param reference           unique transaction reference
      * @param narration           transfer narration
      * @return provider transaction reference / session ID
+     * @throws TransferOutcomeUnknownException the money may have left: keep it held and ask the bank
+     * @throws RuntimeException any other failure: nothing was sent, so it can be refunded
      */
     default String initiateTransferWithContext(
             String debitAccountNumber, String debitAccountName,

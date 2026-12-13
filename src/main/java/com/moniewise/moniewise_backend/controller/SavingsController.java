@@ -162,8 +162,7 @@ public class SavingsController {
             Principal principal) {
         try {
             User user = currentUser(principal.getName());
-            SavingsGoal result = savingsService.transferSavingsToBank(user.getId(), savingsGoalId, request);
-            return ResponseEntity.ok(result);
+            return sent(savingsService.transferSavingsToBank(user.getId(), savingsGoalId, request));
         } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
             // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
             throw blocked;
@@ -186,8 +185,7 @@ public class SavingsController {
             Principal principal) {
         try {
             User user = currentUser(principal.getName());
-            SavingsGoal result = savingsService.transferSavingsToUser(user.getId(), savingsGoalId, request);
-            return ResponseEntity.ok(result);
+            return sent(savingsService.transferSavingsToUser(user.getId(), savingsGoalId, request));
         } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
             // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
             throw blocked;
@@ -198,6 +196,11 @@ public class SavingsController {
             logger.error("System error during savings P2P transfer", e);
             return ResponseEntity.internalServerError().body("An error occurred while sending your savings.");
         }
+    }
+
+    /** 202: the bank has not told us yet what happened. The money is held until we know. */
+    private static ResponseEntity<?> sent(SavingsService.SentFromSavings sent) {
+        return ResponseEntity.status(sent.processing() ? HttpStatus.ACCEPTED : HttpStatus.OK).body(sent.pot());
     }
 
     /**
