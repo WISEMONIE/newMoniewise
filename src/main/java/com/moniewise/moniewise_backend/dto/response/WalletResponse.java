@@ -35,4 +35,11 @@ public class WalletResponse {
      */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     java.util.Map<String, Object> restriction;
+
+    /** The parts of {@link #totalHoldings}, read together with it, so they always add up. */
+    WalletHoldings holdings;
+
+    /** Absent when no running budget has money to send. */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    NextTransferFee nextTransferFee;
 }

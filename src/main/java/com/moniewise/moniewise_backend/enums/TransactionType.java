@@ -107,6 +107,13 @@ public enum TransactionType {
      * before activation. User-visible — shows in Activity.
      * Reference pattern: BUD-FEE-REFUND-{budgetId}-{timestamp}
      */
-    BUDGET_CREATION_FEE_REFUND
+    BUDGET_CREATION_FEE_REFUND,
+
+    /**
+     * Free wallet money put into the customer's own fee reserve for their next transfer. Shown in
+     * Activity, but never counted as spending or income: the fee itself is counted when it is charged.
+     * Reference pattern: FEE-SET-ASIDE-{uuid}
+     */
+    TRANSFER_FEE_SET_ASIDE
 
     }

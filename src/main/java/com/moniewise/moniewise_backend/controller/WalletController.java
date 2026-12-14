@@ -4,6 +4,8 @@ import com.moniewise.moniewise_backend.dto.request.UpdateBankDetailsRequest;
 import com.moniewise.moniewise_backend.dto.request.WithdrawalQuoteRequest;
 import com.moniewise.moniewise_backend.dto.request.WithdrawalRequest;
 import com.moniewise.moniewise_backend.dto.response.FeeReserveResponse;
+import com.moniewise.moniewise_backend.dto.response.NextTransferFee;
+import com.moniewise.moniewise_backend.dto.response.WalletHoldings;
 import com.moniewise.moniewise_backend.dto.response.WithdrawalQuoteResponse;
 import com.moniewise.moniewise_backend.dto.response.WalletResponse;
 import com.moniewise.moniewise_backend.entity.User;
@@ -42,6 +44,9 @@ public class WalletController {
 
     @org.springframework.beans.factory.annotation.Autowired
     private com.moniewise.moniewise_backend.service.WalletOpeningService walletOpeningService;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.moniewise.moniewise_backend.service.NextTransferFeeService nextTransferFees;
 
     public WalletController(WalletService walletService,
                             UserService userService,
@@ -90,10 +95,10 @@ public class WalletController {
 
     private WalletResponse walletResponse(User user, Wallet wallet) {
         Long userId = user.getId();
-        BigDecimal totalHoldings = walletService.getTotalHoldings(userId);
+        WalletHoldings holdings = walletService.getHoldings(userId);
 
         return new WalletResponse(
-                wallet.getBalance(),
+                holdings.available(),
                 wallet.getCurrency(),
                 wallet.getAccountNumber(),
                 wallet.getBankName(),
@@ -101,9 +106,21 @@ public class WalletController {
                 wallet.getStatus().name(),
                 wallet.getUpdatedAt(),
                 wallet.getProviderName(),
-                totalHoldings,
-                walletOpeningRestriction(userId)
+                holdings.total(),
+                walletOpeningRestriction(userId),
+                holdings,
+                nextTransferFee(userId, wallet, holdings)
         );
+    }
+
+    /** A warning is never worth losing the balance for. */
+    private NextTransferFee nextTransferFee(Long userId, Wallet wallet, WalletHoldings holdings) {
+        try {
+            return nextTransferFees.forWallet(userId, wallet, holdings);
+        } catch (RuntimeException e) {
+            log.warn("[Wallet] Could not work out the next transfer fee: {}", e.toString());
+            return null;
+        }
     }
 
     /**
@@ -437,5 +454,18 @@ public class WalletController {
         var reserve = feeReserveService.getReserve(user.getId());
         var estimates = feeReserveService.getActiveEstimates(user.getId());
         return ResponseEntity.ok(FeeReserveResponse.from(reserve, estimates));
+    }
+
+    /**
+     * Sets free wallet money aside for the next transfer's fee, when it is needed and there is enough.
+     * Safe to ask again: {@code moved} is zero when it is already covered.
+     */
+    @PostMapping("/fee-reserve/top-up")
+    public ResponseEntity<?> topUpFeeReserve(Authentication authentication) {
+        User user = currentUser(authentication.getName());
+        BigDecimal moved = nextTransferFees.topUp(user.getId());
+        return ResponseEntity.ok(Map.of(
+                "moved", moved,
+                "wallet", walletResponse(user, walletService.getWalletByUserId(user.getId()))));
     }
 }

@@ -96,6 +96,10 @@ public class TransactionPresentation {
                 sender = "Main Wallet";
                 recipient = "Wisemonie Fee";
                 break;
+            case TRANSFER_FEE_SET_ASIDE:
+                sender = "Available";
+                recipient = "Your fee money";
+                break;
             case BUDGET_UNALLOCATED_REFUNDED:
                 sender = "Unallocated Funds";
                 recipient = "Main Wallet";
@@ -157,6 +161,7 @@ public class TransactionPresentation {
                 case BUDGET_CREATION_FEE_REFUND -> "Creation fee refunded";
                 case WALLET_WITHDRAWAL_FEE -> "Withdrawal fee";
                 case WALLET_ENVELOPE_TRANSFER_FEE -> "Transfer fee";
+                case TRANSFER_FEE_SET_ASIDE -> "Set aside for transaction fees";
                 case BUDGET_ALLOCATION -> "Allocated to budget";
                 case BUDGET_UNALLOCATED_REFUNDED -> "Refunded to wallet";
                 case VAS_PURCHASE -> reversed ? "Purchase reversed" : "Airtime & Data";
@@ -291,6 +296,7 @@ public class TransactionPresentation {
                     WALLET_DEDUCTION,
                     WALLET_WITHDRAWAL_FEE,
                     WALLET_ENVELOPE_TRANSFER_FEE,
+                    TRANSFER_FEE_SET_ASIDE,
                     BUDGET_CREATION_FEE,
                     BUDGET_ALLOCATION,
                     WALLET_WITHDRAWAL,

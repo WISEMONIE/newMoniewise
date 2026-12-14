@@ -261,6 +261,39 @@ public class FeeReserveService {
                 returnCoveredFees(userId, cover.getAmount().min(refundedFee), transferRef));
     }
 
+    // ── Fill the reserve for the next transfer (wallet → reserve) ──
+
+    /** Whether money put in the reserve now is given back when a budget ends. */
+    @Transactional(readOnly = true)
+    public boolean hasBudgetUsingReserve(Long userId) {
+        return feeReserveRepository.findByUserId(userId)
+                .map(r -> !feeReserveEstimateRepository.findByFeeReserveIdAndActiveTrue(r.getId()).isEmpty())
+                .orElse(false);
+    }
+
+    /**
+     * Brings the reserve up to {@code needed} with free wallet money. All or nothing: part of a fee
+     * would leave the wallet with less and still not pay for a transfer. Returns the amount moved.
+     */
+    @Transactional
+    public BigDecimal fillFromWallet(Long userId, BigDecimal needed) {
+        Wallet wallet = walletRepository.findByUserIdForUpdate(userId).orElse(null); // wallet before reserve
+        FeeReserve reserve = feeReserveRepository.findByUserIdForUpdate(userId).orElse(null);
+        if (wallet == null || reserve == null || !hasBudgetUsingReserve(userId)) return BigDecimal.ZERO;
+
+        BigDecimal missing = needed.subtract(reserve.getBalance());
+        if (missing.signum() <= 0 || wallet.getBalance().compareTo(missing) < 0) return BigDecimal.ZERO;
+
+        wallet.setBalance(wallet.getBalance().subtract(missing));
+        walletRepository.save(wallet);
+        reserve.setBalance(reserve.getBalance().add(missing));
+        recalculateReserveTotals(reserve);
+        recordTransaction(reserve, FeeReserveTransactionType.TOP_UP, missing,
+                "next-transfer:" + System.currentTimeMillis(), "Set aside from the wallet for the next transfer fee");
+        logger.info("[FeeReserve] User {} — set ₦{} aside for the next transfer fee", userId, missing);
+        return missing;
+    }
+
     static final String COVER_PREFIX = "fee-cover:";
     static final String RETURN_PREFIX = "fee-cover-return:";
 
@@ -302,7 +335,10 @@ public class FeeReserveService {
         BigDecimal budgetEstimate = feeReserveEstimateRepository.sumEstimatedTotalByBudgetId(budgetId);
         feeReserveEstimateRepository.deactivateByBudgetId(budgetId);
 
-        BigDecimal releaseAmount = budgetEstimate.min(reserve.getBalance());
+        // After the last budget nothing needs the reserve, so all of it goes back. It can hold more
+        // than the estimates when it was filled for a single transfer.
+        boolean stillNeeded = !feeReserveEstimateRepository.findByFeeReserveIdAndActiveTrue(reserve.getId()).isEmpty();
+        BigDecimal releaseAmount = stillNeeded ? budgetEstimate.min(reserve.getBalance()) : reserve.getBalance();
         if (releaseAmount.compareTo(BigDecimal.ZERO) <= 0) {
             recalculateReserveTotals(reserve);
             return;
