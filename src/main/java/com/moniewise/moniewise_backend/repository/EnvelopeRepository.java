@@ -31,6 +31,12 @@ public interface EnvelopeRepository extends JpaRepository<Envelope, Long> {
     BigDecimal sumTotalRemainingByUserIdAndBudgetStatuses(
             @Param("userId") Long userId,
             @Param("statuses") Collection<BudgetStatus> statuses);
+
+    @Query("SELECT e FROM Envelope e WHERE e.budget.user.id = :userId AND e.budget.status = :status"
+            + " AND e.deletedAt IS NULL")
+    List<Envelope> findLiveByUserIdAndBudgetStatus(
+            @Param("userId") Long userId, @Param("status") BudgetStatus status);
+
     @Query("SELECT e FROM Envelope e WHERE e.budget.id = :budgetId")
     List<Envelope> findByBudgetId(Long budgetId);
 

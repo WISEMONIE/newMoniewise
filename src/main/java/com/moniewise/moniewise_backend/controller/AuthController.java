@@ -22,10 +22,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.*;
 
 import javax.servlet.http.HttpServletRequest;
@@ -198,6 +200,8 @@ public class AuthController {
             abuseProtectionService.recordSuccess(AbuseProtectionService.LOGIN, throttleKey);
             boolean needsProfileUpdate = needsProfileUpdate(user);
             return ResponseEntity.ok(buildAuthPayload(token, needsProfileUpdate));
+        } catch (DataAccessException | TransactionException e) {
+            throw e; // the database did not answer; that is not a wrong password
         } catch (RuntimeException e) {
             abuseProtectionService.recordFailure(AbuseProtectionService.LOGIN, throttleKey);
             if ("OTP verification required".equals(e.getMessage())) {
@@ -242,6 +246,8 @@ public class AuthController {
                     getIdleTimeoutSeconds(),
                     getWarningLeadSeconds()
             ));
+        } catch (DataAccessException | TransactionException e) {
+            throw e; // the database did not answer; "log in again" would sign them out
         } catch (Exception e) {
             logger.warn("Token refresh failed: {}", e.getMessage());
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "Please log in again"));

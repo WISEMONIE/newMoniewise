@@ -71,8 +71,12 @@ public class TransactionService {
             USER_TO_USER,
             WALLET_TO_USER,
             BUDGET_TOP_UP,
-            BUDGET_CREATION_FEE_REFUND
+            BUDGET_CREATION_FEE_REFUND,
+            TRANSFER_FEE_SET_ASIDE
     );
+
+    /** Still the customer's own money in another pocket: shown, but neither income nor spending. */
+    private static final Set<TransactionType> OWN_MONEY_MOVES = EnumSet.of(TRANSFER_FEE_SET_ASIDE);
 
     private static final Set<TransactionType> USER_VISIBLE_OUTGOING_TYPES = EnumSet.of(
             ENVELOPE_DISBURSEMENT,
@@ -304,6 +308,7 @@ public class TransactionService {
 
         Set<TransactionType> incomingTypes = EnumSet.copyOf(USER_VISIBLE_TYPES);
         incomingTypes.removeAll(USER_VISIBLE_OUTGOING_TYPES);
+        incomingTypes.removeAll(OWN_MONEY_MOVES);
 
         BigDecimal incoming = transactionLogRepo.sumAbsoluteAmountByUserAndDateRangeAndTypes(
                 userId,
@@ -402,6 +407,11 @@ public class TransactionService {
                         ? "Transfer fee — " + feeRecipient
                         : "Transfer fee";
                 subtitle = "Bank transfer fee";
+                iconType = "FEE";
+                break;
+            case TRANSFER_FEE_SET_ASIDE:
+                title = "Set aside for transaction fees";
+                subtitle = "From Available";
                 iconType = "FEE";
                 break;
             case ENVELOPE_TO_ENVELOPE:

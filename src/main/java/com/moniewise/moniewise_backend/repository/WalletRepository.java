@@ -88,6 +88,24 @@ public interface WalletRepository extends JpaRepository<Wallet, Long> {
     Optional<Wallet> findByRevenueWalletTrue();
 
     /**
+     * Everything a customer holds, read in one statement. Read one by one, money that moves in
+     * between would be counted twice or not at all.
+     * Savings count until the money is taken out, not only until their day comes.
+     */
+    @Query("SELECT new com.moniewise.moniewise_backend.dto.response.WalletHoldings("
+            + " (SELECT SUM(e.totalRemainingAmount) FROM Envelope e WHERE e.budget.user.id = :userId"
+            + "   AND e.deletedAt IS NULL AND e.budget.status IN ("
+            + "     com.moniewise.moniewise_backend.enums.BudgetStatus.ACTIVE,"
+            + "     com.moniewise.moniewise_backend.enums.BudgetStatus.SCHEDULED)),"
+            + " (SELECT SUM(s.currentBalance) FROM SavingsGoal s WHERE s.user.id = :userId AND s.status IN ("
+            + "     com.moniewise.moniewise_backend.enums.SavingsStatus.ACTIVE,"
+            + "     com.moniewise.moniewise_backend.enums.SavingsStatus.MATURED)),"
+            + " (SELECT SUM(w.balance) FROM Wallet w WHERE w.user.id = :userId),"
+            + " (SELECT SUM(r.balance) FROM FeeReserve r WHERE r.user.id = :userId))"
+            + " FROM User u WHERE u.id = :userId")
+    Optional<com.moniewise.moniewise_backend.dto.response.WalletHoldings> findHoldings(@Param("userId") Long userId);
+
+    /**
      * Customer Rubies wallets whose opening fee was never written, either as
      * WALLET-OPEN-{userId} or as the older KYC-BVN-{userId}- row.
      */

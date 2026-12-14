@@ -193,7 +193,7 @@ class HomeIntegrationTest {
 
     @Test
     void aBalanceThatCannotBeReadIsMissingNotZero() throws Exception {
-        doThrow(new IllegalStateException("db slow")).when(walletService).getTotalHoldings(anyLong());
+        doThrow(new IllegalStateException("db slow")).when(walletService).getHoldings(anyLong());
         JsonNode home = ok("/home");
         assertEquals(json.readTree("[\"wallet\"]"), home.get("missing"));
         assertFalse(home.has("wallet"));

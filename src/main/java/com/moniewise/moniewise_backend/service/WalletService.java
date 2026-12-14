@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.moniewise.moniewise_backend.dto.TransferFeeQuote;
 import com.moniewise.moniewise_backend.dto.request.UpdateBankDetailsRequest;
 import com.moniewise.moniewise_backend.dto.request.WithdrawalRequest;
+import com.moniewise.moniewise_backend.dto.response.WalletHoldings;
 import com.moniewise.moniewise_backend.dto.response.WithdrawalQuoteResponse;
 import com.moniewise.moniewise_backend.psp.rubies.RubiesGateway;
 import com.moniewise.moniewise_backend.entity.TransactionLog;
@@ -220,31 +221,17 @@ public class WalletService {
         return wallet;
     }
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    private com.moniewise.moniewise_backend.repository.FeeReserveRepository feeReserveRepository;
-
     /** Everything the customer holds: free wallet money, budgets, savings and the fee reserve. */
     @Transactional(readOnly = true)
-    public BigDecimal getTotalHoldings(Long userId) {
-        BigDecimal walletBalance = walletRepository.findByUserId(userId)
-                .map(w -> w.getBalance() != null ? w.getBalance() : BigDecimal.ZERO)
-                .orElse(BigDecimal.ZERO);
-
-        BigDecimal envelopeTotal = envelopeRepository.sumTotalRemainingByUserIdAndBudgetStatuses(
-                userId, List.of(BudgetStatus.ACTIVE, BudgetStatus.SCHEDULED));
-        BigDecimal savingsTotal = savingsGoalRepository.sumBalanceByUserIdAndStatus(
-                userId, SavingsStatus.ACTIVE);
-
-        // The fee reserve ("Fee Cover") is the customer's money set aside from the
-        // wallet to pay transfer fees. It left the wallet balance, so it must be
-        // added back or the total is short by exactly that amount.
-        BigDecimal feeReserve = feeReserveRepository == null ? BigDecimal.ZERO
-                : feeReserveRepository.findByUserId(userId)
-                        .map(r -> r.getBalance() != null ? r.getBalance() : BigDecimal.ZERO)
-                        .orElse(BigDecimal.ZERO);
-
-        return walletBalance.add(envelopeTotal).add(savingsTotal).add(feeReserve);
+    public WalletHoldings getHoldings(Long userId) {
+        return walletRepository.findHoldings(userId)
+                .orElseGet(() -> new WalletHoldings(null, null, null, null));
     }
+
+    public BigDecimal getTotalHoldings(Long userId) {
+        return getHoldings(userId).total();
+    }
+
     public Map<String, Object> getLinkedBankInfo(Long userId, String email) {
         Wallet wallet = walletRepository.findByUserId(userId)
                 .orElseThrow(() -> new IllegalArgumentException("Wallet not found for user ID: " + userId));
