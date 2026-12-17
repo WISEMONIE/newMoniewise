@@ -783,7 +783,11 @@ public class EnvelopeService {
                     String timeStr = (String) conditions.get("disbursementTime");
                     try {
                         LocalTime startTime = LocalTime.parse(timeStr);
-                        if (!createdToday && now.toLocalTime().isBefore(startTime)) {
+                        // Made today and not opened yet (made before the opening time):
+                        // stays shut until the scheduled release, like any other day.
+                        // Made today and opened at creation: stays open.
+                        boolean openedToday = createdToday && envelope.getLastDisbursedAt() != null;
+                        if (!openedToday && now.toLocalTime().isBefore(startTime)) {
                             return BigDecimal.ZERO;
                         }
                     } catch (DateTimeParseException e) {
@@ -1061,7 +1065,8 @@ public class EnvelopeService {
                 if (conditions.containsKey("disbursementTime")) {
                     String dailyTimeStr = (String) conditions.get("disbursementTime");
                     LocalTime startTime = LocalTime.parse(dailyTimeStr);
-                    if (!createdToday && now.toLocalTime().isBefore(startTime)) {
+                    boolean openedToday = createdToday && source.getLastDisbursedAt() != null;
+                    if (!openedToday && now.toLocalTime().isBefore(startTime)) {
                         throw new IllegalArgumentException("Daily funds are locked until " + startTime);
                     }
                 }
@@ -2618,8 +2623,9 @@ public class EnvelopeService {
             if ("daily".equals(type)) {
                 if (conditions.containsKey("disbursementTime")) {
                     LocalTime startTime = LocalTime.parse((String) conditions.get("disbursementTime"));
-                    // STRICT: If not created today AND time is early -> HIDE MONEY
-                    if (!createdToday && now.toLocalTime().isBefore(startTime)) {
+                    // Early in the day nothing shows, unless the share opened when it was made today.
+                    boolean openedToday = createdToday && envelope.getLastDisbursedAt() != null;
+                    if (!openedToday && now.toLocalTime().isBefore(startTime)) {
                         return BigDecimal.ZERO;
                     }
                 }
