@@ -149,7 +149,9 @@ class WaitingPlanIntegrationTest {
         WaitingPlan p = plans.findFirstByUserIdAndStatusOrderByCreatedAtDesc(user.getId(), "STARTED").orElseThrow();
         assertNotNull(p.getStartedBudgetId());
         assertEquals(List.of("Your plan has started"), pushTitles());
-        assertEquals("NONE", service.current(user.getEmail()).get("status"), "nothing waits any more");
+        Map<String, Object> after = service.current(user.getEmail());
+        assertEquals("STARTED", after.get("status"), "the app sees that it started");
+        assertEquals(p.getStartedBudgetId(), after.get("budgetId"));
     }
 
     @Test

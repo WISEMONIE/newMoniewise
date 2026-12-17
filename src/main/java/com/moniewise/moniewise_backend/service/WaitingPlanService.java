@@ -101,13 +101,20 @@ public class WaitingPlanService {
         return view(plan, funding);
     }
 
-    /** The newest plan and, while it waits, how much more is needed. Starts it if the money is there. */
+    /**
+     * The newest plan that was not cancelled: WAITING (with how much more is
+     * needed), STARTED (with budgetId) or FAILED (with error). Starts a waiting
+     * plan if the money is there. NONE when there is no such plan.
+     */
     public Map<String, Object> current(String email) {
         User user = user(email);
-        WaitingPlan plan = plans.findFirstByUserIdAndStatusOrderByCreatedAtDesc(user.getId(), WaitingPlan.WAITING)
+        WaitingPlan plan = plans.findFirstByUserIdAndStatusNotOrderByCreatedAtDesc(user.getId(), WaitingPlan.CANCELLED)
                 .orElse(null);
         if (plan == null) {
             return Map.of("status", "NONE");
+        }
+        if (!WaitingPlan.WAITING.equals(plan.getStatus())) {
+            return view(plan, null);
         }
         tryStart(plan, user);
         WaitingPlan fresh = plans.findById(plan.getId()).orElse(plan);

@@ -19,6 +19,8 @@ public interface WaitingPlanRepository extends JpaRepository<WaitingPlan, Long> 
 
     List<WaitingPlan> findByUserIdAndStatus(Long userId, String status);
 
+    Optional<WaitingPlan> findFirstByUserIdAndStatusNotOrderByCreatedAtDesc(Long userId, String status);
+
     List<WaitingPlan> findTop200ByStatusOrderByCreatedAtAsc(String status);
 
     List<WaitingPlan> findByStatusAndClaimedAtBefore(String status, LocalDateTime before);
