@@ -141,11 +141,14 @@ class SavingsNudgeIntegrationTest {
     void theSavingDayPushIsDueOnTheChosenDayOnlyAndOnce() {
         LocalDate today = LocalDate.now(LAGOS);
         SavingsGoal g = create("WEEK", todayWeekday());
-        assertTrue(SavingsLifeCycleManager.savingDayReminderDue(g, today, 9));
-        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, today, 7), "not before 8 AM");
-        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, today.plusDays(1), 9), "not another day");
-        g.setLastSaveReminderDate(today);
-        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, today, 12), "once a day");
+        assertEquals(today, fresh(g.getId()).getLastSaveReminderDate(), "the day it is made counts as reminded");
+        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, today, 9), "no push minutes after making it");
+        LocalDate nextWeek = today.plusWeeks(1);
+        assertTrue(SavingsLifeCycleManager.savingDayReminderDue(g, nextWeek, 9));
+        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, nextWeek, 7), "not before 8 AM");
+        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, nextWeek.plusDays(1), 9), "not another day");
+        g.setLastSaveReminderDate(nextWeek);
+        assertFalse(SavingsLifeCycleManager.savingDayReminderDue(g, nextWeek, 12), "once a day");
 
         jdbc.update("UPDATE savings_goals SET name = 'Rent old' WHERE id = ?", g.getId());
         SavingsGoal none = create("NONE", null);

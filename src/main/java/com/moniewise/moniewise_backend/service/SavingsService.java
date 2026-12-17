@@ -1261,6 +1261,10 @@ public class SavingsService {
             boolean none = SavingsNudgeRules.NONE.equals(e);
             goal.setRemindDay(none ? null : day);
             goal.setRemindAmount(none ? null : amount);
+            if (!none) {
+                // The day reminders are chosen counts as reminded: no "saving day" push minutes later.
+                goal.setLastSaveReminderDate(LocalDate.now(ZoneId.of("Africa/Lagos")));
+            }
         }
         if (cheerMarks != null) {
             String marks = cheerMarks.stream()
