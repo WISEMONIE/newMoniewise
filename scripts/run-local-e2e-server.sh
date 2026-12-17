@@ -51,5 +51,5 @@ export E2E_SERVE=true E2E_DIR="$WORK"
 cd "$(dirname "$0")/.."
 echo "E2E_DIR=$(cygpath -m "$WORK")"
 echo "PG_PORT=$PORT"
-# Serves until "$WORK/stop" exists (the app's run makes it), or 30 minutes.
+# Serves until "$WORK/stop" exists (the app's run makes it), or E2E_MINUTES (default 30).
 ./mvnw -q -o test -Dtest=LocalE2eServer -Dsurefire.failIfNoSpecifiedTests=false "$@"
