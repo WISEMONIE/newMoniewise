@@ -453,4 +453,13 @@ public interface TransactionLogRepository extends JpaRepository<TransactionLog, 
         """)
     List<TransactionLog> findCompletedTransfersWithFees();
 
+
+    /** One savings' money in and out: rows linked to it, and older unlinked rows that name it. */
+    @org.springframework.data.jpa.repository.Query("SELECT t FROM TransactionLog t WHERE t.userId = :userId "
+            + "AND (t.savingsGoalId = :goalId OR (t.savingsGoalId IS NULL AND t.description IN :oldWords)) "
+            + "ORDER BY t.createdAt DESC, t.id DESC")
+    java.util.List<com.moniewise.moniewise_backend.entity.TransactionLog> findSavingsHistory(
+            @org.springframework.data.repository.query.Param("userId") Long userId,
+            @org.springframework.data.repository.query.Param("goalId") Long goalId,
+            @org.springframework.data.repository.query.Param("oldWords") java.util.List<String> oldWords);
 }

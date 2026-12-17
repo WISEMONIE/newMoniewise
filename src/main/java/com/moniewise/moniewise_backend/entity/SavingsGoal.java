@@ -86,6 +86,33 @@ public class SavingsGoal {
     @Column(name = "last_prep_reminder_date")
     private LocalDate lastPrepReminderDate;
 
+    /** WEEK, TWO_WEEKS, MONTH or NONE. Null on savings made before reminders could be chosen. */
+    @Column(name = "remind_every", length = 20)
+    private String remindEvery;
+
+    /** 1-7 (Monday-Sunday) for weekly reminders; 1, 15 or 28 for monthly. */
+    @Column(name = "remind_day")
+    private Integer remindDay;
+
+    @Column(name = "remind_amount", precision = 19, scale = 2)
+    private BigDecimal remindAmount;
+
+    @Column(name = "last_save_reminder_date")
+    private LocalDate lastSaveReminderDate;
+
+    /** Chosen cheer marks, e.g. "25,50,75". */
+    @Column(name = "cheer_marks", length = 40)
+    private String cheerMarks;
+
+    @Column(name = "cheered_up_to", nullable = false, columnDefinition = "integer default 0")
+    private int cheeredUpTo = 0;
+
+    @Column(name = "streak_count", nullable = false, columnDefinition = "integer default 0")
+    private int streakCount = 0;
+
+    @Column(name = "streak_period")
+    private Long streakPeriod;
+
     /** When the person accepted the event lock. Null on older pots. */
     private LocalDateTime termsAcceptedAt;
 

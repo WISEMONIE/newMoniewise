@@ -131,6 +131,17 @@ public class SavingsController {
      * POST: Withdraw from a matured savings goal to the wallet.
      * Optional body {"amount": ...} = partial withdrawal; no body = full payout.
      */
+    /** Money in and out of this savings, newest first. */
+    @GetMapping("/{id}/history")
+    public ResponseEntity<?> history(@PathVariable("id") Long savingsGoalId, Principal principal) {
+        try {
+            User user = currentUser(principal.getName());
+            return ResponseEntity.ok(savingsService.history(user.getId(), savingsGoalId));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(e.getMessage());
+        }
+    }
+
     @PostMapping("/{id}/withdraw")
     public ResponseEntity<?> withdrawSavings(
             @PathVariable("id") Long savingsGoalId,

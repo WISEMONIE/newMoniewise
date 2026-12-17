@@ -221,16 +221,25 @@ public class SavingsService {
             goal.setRemindMorning(Boolean.TRUE.equals(request.getRemindMorning()));
             goal.setTermsAcceptedAt(LocalDateTime.now(ZoneId.of("Africa/Lagos")));
         }
+        if (request.getRemindEvery() != null || request.getCheerMarks() != null) {
+            applyNudgeChoices(goal, request.getRemindEvery(), request.getRemindDay(),
+                    request.getRemindAmount(), request.getCheerMarks());
+        }
         
         // 3. Handle Initial Deposit (e.g., the 800k)
+        TransactionLog firstDepositLog = null;
         if (initialDeposit != null && initialDeposit.compareTo(BigDecimal.ZERO) > 0) {
             // Deduct from Main Wallet
             walletService.debitWalletForWithdrawal(userId, initialDeposit, "fund this savings");
 
             goal.setCurrentBalance(initialDeposit);
+            goal.setStreakCount(1); // the first money in is the first save
+            goal.setStreakPeriod(0L);
+            goal.setCheeredUpTo(SavingsNudgeRules.reachedUpTo(0, initialDeposit, targetAmount));
 
             // Log the Transaction
             TransactionLog log = new TransactionLog();
+            firstDepositLog = log;
             log.setUserId(userId);
             log.setAmount(initialDeposit);
             // NOTE: Add SAVINGS_DEPOSIT to your TransactionType Enum!
@@ -245,6 +254,10 @@ public class SavingsService {
         }
 
         SavingsGoal saved = savingsGoalRepository.save(goal);
+        if (firstDepositLog != null) {
+            firstDepositLog.setSavingsGoalId(saved.getId());
+            transactionLogRepository.save(firstDepositLog);
+        }
         savingsCacheService.evictUserSavingsCachesAfterCommit(userId);
         logger.info("Created Savings Goal '{}' for User {} with initial balance ₦{}", name, userId, saved.getCurrentBalance());
 
@@ -326,6 +339,19 @@ public class SavingsService {
             changed = true;
         }
 
+        if (request.getRemindEvery() != null || request.getRemindDay() != null
+                || request.getRemindAmount() != null || request.getCheerMarks() != null) {
+            String every = request.getRemindEvery() != null ? request.getRemindEvery() : goal.getRemindEvery();
+            Integer day = request.getRemindDay() != null ? request.getRemindDay() : goal.getRemindDay();
+            BigDecimal amount = request.getRemindAmount() != null ? request.getRemindAmount() : goal.getRemindAmount();
+            if (request.getRemindEvery() != null && !request.getRemindEvery().equalsIgnoreCase(
+                    String.valueOf(goal.getRemindEvery())) && request.getRemindDay() == null) {
+                day = null; // a new gap needs its own day
+            }
+            applyNudgeChoices(goal, every, day, amount, request.getCheerMarks());
+            changed = true;
+        }
+
         if (request.getMaturityDate() != null) {
             LocalDate next = request.getMaturityDate();
             if (!next.isAfter(goal.getMaturityDate())) {
@@ -354,8 +380,8 @@ public class SavingsService {
 
     /**
      * Moves envelope money into an open event. Callers already hold a transaction.
-     * This method has no transaction of its own: a scheduled activation wraps it in a
-     * savepoint, and a failure there must not mark the budget start as rollback-only.
+     * This method has no transaction of its own. Scheduled callers check the savings
+     * first (savingsSweepSkipReason), so it does not fail inside their transaction.
      */
     public void sweepEnvelopeToSavings(Long userId, Long savingsGoalId, BigDecimal amount,
                                        String envelopeName, Long budgetId, Long envelopeId) {
@@ -383,6 +409,7 @@ public class SavingsService {
         log.setAmount(amount);
         log.setTransactionType(TransactionType.SAVINGS_DEPOSIT);
         log.setDescription("Swept from Budget Envelope: " + envelopeName);
+        log.setSavingsGoalId(goal.getId());
         log.setStatus(TransactionStatus.COMPLETED);
         log.setReference("SWEEP-" + UUID.randomUUID().toString());
         log.setCreatedAt(LocalDateTime.now());
@@ -394,6 +421,8 @@ public class SavingsService {
                 String.format("₦%,.2f moved from your '%s' envelope into '%s'.",
                         amount, envelopeName, goal.getName()),
                 NotificationType.SAVINGS_DEPOSIT);
+        cheerNewMarks(userId, goal);
+        savingsGoalRepository.save(goal);
     }
 
     @Transactional
@@ -520,6 +549,7 @@ public class SavingsService {
         log.setUserId(userId);
         log.setAmount(amount);
         log.setTransactionType(TransactionType.SAVINGS_WITHDRAWAL);
+        log.setSavingsGoalId(goal.getId());
         log.setDescription((isFull ? "Withdrawal from matured savings: " : "Partial withdrawal from matured savings: ")
                 + goal.getName());
         log.setStatus(TransactionStatus.COMPLETED);
@@ -576,6 +606,7 @@ public class SavingsService {
             log.setUserId(userId);
             log.setAmount(principal);
             log.setTransactionType(TransactionType.SAVINGS_WITHDRAWAL);
+            log.setSavingsGoalId(goal.getId());
             log.setDescription("Early savings break on account closure: " + goal.getName()
                     + (forfeitedBonus.compareTo(BigDecimal.ZERO) > 0
                             ? String.format(" (₦%,.2f bonus forfeited)", forfeitedBonus) : ""));
@@ -1169,6 +1200,7 @@ public class SavingsService {
         }
 
         goal.setCurrentBalance(goal.getCurrentBalance().add(amount));
+        countTowardStreak(goal);
         SavingsGoal updatedGoal = savingsGoalRepository.save(goal);
         savingsCacheService.evictUserSavingsCachesAfterCommit(userId);
         savingsProjectionWebSocketService.sendTopUpProjectionAfterCommit(
@@ -1184,6 +1216,7 @@ public class SavingsService {
         log.setAmount(amount);
         log.setTransactionType(TransactionType.SAVINGS_DEPOSIT);
         log.setDescription("Manual top-up to Savings: " + goal.getName());
+        log.setSavingsGoalId(goal.getId());
         log.setStatus(TransactionStatus.COMPLETED);
         log.setReference("SAVE-TOPUP-" + UUID.randomUUID().toString());
         log.setCreatedAt(LocalDateTime.now());
@@ -1197,6 +1230,9 @@ public class SavingsService {
                         amount, goal.getName()),
                 NotificationType.SAVINGS_DEPOSIT);
 
+        cheerNewMarks(userId, updatedGoal);
+        updatedGoal = savingsGoalRepository.save(updatedGoal);
+
         // 5. Celebrate hitting the target.
         if (updatedGoal.getCurrentBalance().compareTo(updatedGoal.getTargetAmount()) >= 0) {
             logger.info("🎉 User {} just hit their savings target for {}!", userId, goal.getName());
@@ -1207,5 +1243,93 @@ public class SavingsService {
         }
 
         return updatedGoal;
+    }
+
+    // ------------------------------------------------------------------
+    // Reminders, streak, cheers, history
+    // ------------------------------------------------------------------
+
+    private void applyNudgeChoices(SavingsGoal goal, String every, Integer day, BigDecimal amount,
+                                   List<Integer> cheerMarks) {
+        String e = SavingsNudgeRules.normalEvery(every);
+        String problem = SavingsNudgeRules.rejection(e, day, amount);
+        if (problem != null) {
+            throw new IllegalArgumentException(problem);
+        }
+        if (e != null) {
+            goal.setRemindEvery(e);
+            boolean none = SavingsNudgeRules.NONE.equals(e);
+            goal.setRemindDay(none ? null : day);
+            goal.setRemindAmount(none ? null : amount);
+        }
+        if (cheerMarks != null) {
+            String marks = cheerMarks.stream()
+                    .filter(SavingsNudgeRules.CHEER_MARKS::contains)
+                    .distinct().sorted()
+                    .map(String::valueOf)
+                    .collect(java.util.stream.Collectors.joining(","));
+            goal.setCheerMarks(marks);
+        }
+    }
+
+    private void countTowardStreak(SavingsGoal goal) {
+        LocalDate today = LocalDate.now(ZoneId.of("Africa/Lagos"));
+        LocalDate start = goal.getStartDate() != null ? goal.getStartDate() : today;
+        long period = SavingsNudgeRules.period(goal.getRemindEvery(), start, today);
+        goal.setStreakCount(SavingsNudgeRules.streakAfterSave(goal.getStreakCount(), goal.getStreakPeriod(), period));
+        goal.setStreakPeriod(period);
+    }
+
+    private void cheerNewMarks(Long userId, SavingsGoal goal) {
+        java.util.Set<Integer> chosen = new java.util.HashSet<>();
+        if (goal.getCheerMarks() != null) {
+            for (String part : goal.getCheerMarks().split(",")) {
+                if (!part.isBlank()) {
+                    chosen.add(Integer.parseInt(part.trim()));
+                }
+            }
+        }
+        for (int mark : SavingsNudgeRules.newMarks(chosen, goal.getCheeredUpTo(),
+                goal.getCurrentBalance(), goal.getTargetAmount())) {
+            notificationService.sendTitledNotification(
+                    userId.toString(),
+                    SavingsNudgeRules.cheerTitle(mark, goal.getName()),
+                    "You have " + ReleaseCopy.naira(goal.getCurrentBalance()) + " of "
+                            + ReleaseCopy.naira(goal.getTargetAmount()) + ". Keep going.",
+                    NotificationType.SAVINGS_DEPOSIT,
+                    "VIEW_SAVINGS", "/savings/" + goal.getId());
+        }
+        goal.setCheeredUpTo(SavingsNudgeRules.reachedUpTo(goal.getCheeredUpTo(),
+                goal.getCurrentBalance(), goal.getTargetAmount()));
+    }
+
+    /** Money in and out of one savings, newest first. Older rows without a savings link are found by their words. */
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> history(Long userId, Long savingsGoalId) {
+        SavingsGoal goal = savingsGoalRepository.findById(savingsGoalId)
+                .orElseThrow(() -> new IllegalArgumentException("Savings not found."));
+        if (goal.getUser() == null || !userId.equals(goal.getUser().getId())) {
+            throw new IllegalArgumentException("Savings not found.");
+        }
+        String n = goal.getName();
+        List<String> oldWords = List.of("Funded savings: " + n, "Manual top-up to Savings: " + n,
+                "Withdrawal from matured savings: " + n, "Partial withdrawal from matured savings: " + n);
+        List<Map<String, Object>> out = new java.util.ArrayList<>();
+        for (TransactionLog log : transactionLogRepository.findSavingsHistory(userId, savingsGoalId, oldWords)) {
+            Map<String, Object> row = new java.util.LinkedHashMap<>();
+            String d = log.getDescription() == null ? "" : log.getDescription();
+            boolean in = log.getTransactionType() == TransactionType.SAVINGS_DEPOSIT;
+            row.put("id", log.getId());
+            row.put("at", log.getCreatedAt());
+            row.put("amount", log.getAmount() == null ? BigDecimal.ZERO : log.getAmount().abs());
+            row.put("direction", in ? "IN" : "OUT");
+            row.put("label", d.startsWith("Swept from Budget Envelope: ")
+                    ? "From your budget: " + d.substring("Swept from Budget Envelope: ".length())
+                    : d.startsWith("Funded savings") ? "Started with"
+                    : d.startsWith("Manual top-up") ? "Top up"
+                    : in ? "Money in" : "Money out");
+            out.add(row);
+        }
+        return out;
     }
 }

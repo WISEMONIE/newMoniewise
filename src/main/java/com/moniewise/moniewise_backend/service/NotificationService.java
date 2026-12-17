@@ -373,6 +373,13 @@ public class NotificationService {
                         String nextAmount = formatAmount(params.getOrDefault("nextAmount", amount));
                         yield IntervalReleaseRules.successMessage(amount, name, lastRelease, nextAmount, intervalDays);
                     }
+                    if (params.containsKey("everyMonths")) {
+                        int everyMonths = IntervalReleaseRules.readIntervalDays(params.get("everyMonths"));
+                        boolean lastRelease = Boolean.TRUE.equals(params.get("monthsLast"))
+                                || "true".equalsIgnoreCase(String.valueOf(params.get("monthsLast")));
+                        String nextAmount = formatAmount(params.getOrDefault("nextAmount", amount));
+                        yield MonthsReleaseRules.successMessage(amount, name, lastRelease, nextAmount, everyMonths);
+                    }
                     yield "\u20A6" + amount + " has been unlocked in your '" + name + "' envelope. It's ready to spend!";
                 }
                 case DISBURSEMENT, DISBURSEMENT_READY -> {

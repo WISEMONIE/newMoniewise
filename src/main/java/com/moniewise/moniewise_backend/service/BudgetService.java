@@ -415,6 +415,17 @@ public class BudgetService {
                         + "' because that savings ends on " + goal.getMaturityDate()
                         + ". Choose a savings that ends after the budget starts, or remove the link.");
             }
+            if (SavingsDripRules.isDrip(conditions)) {
+                String every = SavingsDripRules.readEvery(conditions);
+                String problem = SavingsDripRules.rejection(request.getStartDate(), request.getEndDate(), every);
+                if (problem == null) {
+                    problem = SavingsDripRules.maturityRejection(request.getStartDate(), request.getEndDate(), every,
+                            goal.getMaturityDate(), goal.getName());
+                }
+                if (problem != null) {
+                    throw new IllegalArgumentException("'" + envelopeRequest.getName() + "': " + problem);
+                }
+            }
         }
     }
 
@@ -969,8 +980,17 @@ public class BudgetService {
             if (conditions != null && "savings_sweep".equalsIgnoreCase((String) conditions.getOrDefault("type", ""))) {
                 if (savedBudget.getStatus() == BudgetStatus.SCHEDULED) {
                     conditions.put("savingsSweepStatus", "PENDING_ACTIVATION");
+                    envelope.setRemainingAmount(BigDecimal.ZERO);
                     envelope.setConditions(conditions);
                     envelopeRepository.save(envelope);
+                } else if (SavingsDripRules.isDrip(conditions)) {
+                    Map<String, Object> dripConditions = new java.util.LinkedHashMap<>(conditions);
+                    ScheduledTask first = budgetLifeCycleManager.startSavingsDrip(
+                            savedBudget, envelope, dripConditions, now);
+                    envelopeRepository.save(envelope);
+                    if (first != null) {
+                        scheduledTaskRepository.save(first);
+                    }
                 } else {
                     try {
                         Long targetSavingsId = Long.valueOf(conditions.get("targetSavingsGoalId").toString());
@@ -1001,7 +1021,8 @@ public class BudgetService {
         List<ScheduledTask> disbursementTasks = new ArrayList<>();
         for (Envelope envelope : envelopes) {
             LocalDateTime nextDisb = envelope.getNextDisbursementAt();
-            if (nextDisb != null && savedBudget.getStatus() == BudgetStatus.ACTIVE) {
+            if (nextDisb != null && savedBudget.getStatus() == BudgetStatus.ACTIVE
+                    && !SavingsDripRules.isDrip(envelope.getConditions())) {
                 disbursementTasks.add(new ScheduledTask(envelope.getId(), "DISBURSEMENT", nextDisb));
             }
         }
@@ -1501,6 +1522,16 @@ public class BudgetService {
             long newDuration = ChronoUnit.DAYS.between(budget.getStartDate(), newEndDate) + 1;
             for (Envelope envelope : envelopes) {
                 Map<String, Object> envelopeConditions = envelope.getConditions();
+                if (envelopeConditions != null && MonthsReleaseRules.TYPE.equalsIgnoreCase(
+                        String.valueOf(envelopeConditions.getOrDefault("type", "")))) {
+                    String monthsProblem = MonthsReleaseRules.rejection(budget.getStartDate(), newEndDate,
+                            MonthsReleaseRules.readEveryMonths(envelopeConditions));
+                    if (monthsProblem != null) {
+                        String envelopeName = envelope.getName() != null ? envelope.getName() : "This envelope";
+                        throw new IllegalArgumentException("'" + envelopeName + "' opens monthly or longer. " + monthsProblem);
+                    }
+                    continue;
+                }
                 if (envelopeConditions == null
                         || !"interval".equalsIgnoreCase(String.valueOf(envelopeConditions.getOrDefault("type", "")))) {
                     continue;
@@ -1535,8 +1566,9 @@ public class BudgetService {
         if (endDateChanged) {
             for (Envelope envelope : envelopes) {
                 Map<String, Object> envelopeConditions = envelope.getConditions();
-                if (envelopeConditions == null
-                        || !"interval".equalsIgnoreCase(String.valueOf(envelopeConditions.getOrDefault("type", "")))) {
+                String rollType = envelopeConditions == null
+                        ? "" : String.valueOf(envelopeConditions.getOrDefault("type", ""));
+                if (!"interval".equalsIgnoreCase(rollType) && !MonthsReleaseRules.TYPE.equalsIgnoreCase(rollType)) {
                     continue;
                 }
                 envelopeService.triggerRecalculation(envelope);
@@ -1829,6 +1861,12 @@ public class BudgetService {
                         ? amount.divide(BigDecimal.valueOf(releases), 2, RoundingMode.HALF_UP)
                         : BigDecimal.ZERO;
             }
+            case MonthsReleaseRules.TYPE -> {
+                int releases = MonthsReleaseRules.releaseCount(start, end, MonthsReleaseRules.readEveryMonths(cond));
+                yield releases > 0
+                        ? amount.divide(BigDecimal.valueOf(releases), 2, RoundingMode.HALF_UP)
+                        : BigDecimal.ZERO;
+            }
             default -> BigDecimal.ZERO;
         };
     }
@@ -1864,6 +1902,11 @@ public class BudgetService {
                 int intervalDays = IntervalReleaseRules.readIntervalDays(cond);
                 IntervalReleaseRules.validate(durationDays, intervalDays);
                 yield IntervalReleaseRules.releaseCount(start, end, intervalDays);
+            }
+            case MonthsReleaseRules.TYPE -> {
+                int everyMonths = MonthsReleaseRules.readEveryMonths(cond);
+                MonthsReleaseRules.validate(start, end, everyMonths);
+                yield MonthsReleaseRules.releaseCount(start, end, everyMonths);
             }
             default -> 1;
         };

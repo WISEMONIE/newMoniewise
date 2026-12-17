@@ -13,6 +13,8 @@ import com.moniewise.moniewise_backend.service.EnvelopeAutoTransferService;
 import com.moniewise.moniewise_backend.service.EnvelopeService;
 import com.moniewise.moniewise_backend.service.ReleaseCopy;
 import com.moniewise.moniewise_backend.service.IntervalReleaseRules;
+import com.moniewise.moniewise_backend.service.MonthsReleaseRules;
+import com.moniewise.moniewise_backend.service.SavingsDripRules;
 import com.moniewise.moniewise_backend.service.WeeklyReleaseRules;
 import com.moniewise.moniewise_backend.service.FeeReserveService;
 import com.moniewise.moniewise_backend.service.MonnieCacheInvalidationService;
@@ -30,7 +32,6 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -72,7 +73,6 @@ public class BudgetLifeCycleManager {
     private final NotificationService notificationService;
     private final TransactionTemplate transactionTemplate;
     /** Savepoint around a sweep so a failed move does not roll back the budget start. */
-    private final TransactionTemplate nestedTransactionTemplate;
     private final NotificationRepository notificationRepository;
     private final PendingDisbursementRepository pendingDisbursementRepository;
     private final EnvelopeService envelopeService;
@@ -118,8 +118,6 @@ public class BudgetLifeCycleManager {
         this.walletService = walletService;
         this.notificationService = notificationService;
         this.transactionTemplate = transactionTemplate;
-        this.nestedTransactionTemplate = new TransactionTemplate(transactionTemplate.getTransactionManager());
-        this.nestedTransactionTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
         this.notificationRepository = notificationRepository;
         this.pendingDisbursementRepository = pendingDisbursementRepository;
         this.envelopeService = envelopeService;
@@ -181,6 +179,10 @@ public class BudgetLifeCycleManager {
             envelope.setNextDisbursementAt(null);
             envelopeRepository.save(envelope);
             return;
+        }
+
+        if (SavingsDripRules.isDrip(envelope.getConditions())) {
+            return; // moved by its own SAVINGS_DRIP tasks
         }
 
         scheduledTaskRepository.cancelPendingByEnvelopeIdAndTaskType(envelope.getId(), "DISBURSEMENT");
@@ -382,6 +384,13 @@ public class BudgetLifeCycleManager {
         String type = conditions.getOrDefault("type", "").toString().toLowerCase();
 
         if ("savings_sweep".equals(type)) {
+            if (SavingsDripRules.isDrip(conditions)) {
+                ScheduledTask first = startSavingsDrip(budget, envelope, conditions, now);
+                if (first != null) {
+                    tasksToSave.add(first);
+                }
+                return;
+            }
             activateScheduledSavingsSweep(budget, envelope, conditions, now, sweepNotes);
             return;
         }
@@ -465,19 +474,17 @@ public class BudgetLifeCycleManager {
         }
 
         try {
-            // The sweep joins this savepoint. If it throws, only the move rolls back.
-            // The budget can still start, and the money stays in the envelope.
-            nestedTransactionTemplate.execute(status -> {
-                savingsService.sweepEnvelopeToSavings(
-                        budget.getUser().getId(),
-                        targetSavingsGoalId,
-                        amount,
-                        envelope.getName(),
-                        budget.getId(),
-                        envelope.getId()
-                );
-                return null;
-            });
+            // savingsSweepSkipReason has already locked and checked the savings, so
+            // this move does not fail for a reason we know of. (A savepoint used to
+            // wrap it, but JPA here has no savepoints, so every move failed.)
+            savingsService.sweepEnvelopeToSavings(
+                    budget.getUser().getId(),
+                    targetSavingsGoalId,
+                    amount,
+                    envelope.getName(),
+                    budget.getId(),
+                    envelope.getId()
+            );
 
             conditions.put("savingsSweepStatus", "COMPLETED");
             conditions.remove("savingsSweepFailureReason");
@@ -499,6 +506,94 @@ public class BudgetLifeCycleManager {
                     sweepNotes
             );
         }
+    }
+
+    /**
+     * Starts "bit by bit": the money stays in the envelope (not spendable) and
+     * the first move is booked. Returns the task to save, or null when there is
+     * nothing to move.
+     */
+    public ScheduledTask startSavingsDrip(Budget budget, Envelope envelope, Map<String, Object> conditions,
+                                          LocalDateTime now) {
+        String every = SavingsDripRules.readEvery(conditions);
+        LocalDateTime first = SavingsDripRules.nextRun(budget.getStartDate(), budget.getEndDate(), every, now);
+        envelope.setRemainingAmount(BigDecimal.ZERO);
+        envelope.setHasMatured(false);
+        if (first == null || availableVaultBalance(envelope).signum() <= 0) {
+            conditions.put("savingsSweepStatus", "COMPLETED");
+            envelope.setConditions(conditions);
+            envelope.setNextDisbursementAt(null);
+            return null;
+        }
+        conditions.put("savingsSweepStatus", "DRIPPING");
+        envelope.setConditions(conditions);
+        envelope.setNextDisbursementAt(first);
+        return new ScheduledTask(envelope.getId(), SavingsDripRules.TASK_TYPE, first);
+    }
+
+    /** One move of "bit by bit": an equal share of what is left, all of it on the last day. */
+    private void processSavingsDrip(Budget budget, Envelope envelope, LocalDateTime now,
+                                    List<OutboxEvent> outboxEventsToSave) {
+        Map<String, Object> conditions = mutableConditions(envelope);
+        if (!SavingsDripRules.isDrip(conditions) || !"DRIPPING".equals(conditions.get("savingsSweepStatus"))) {
+            return;
+        }
+        BigDecimal left = availableVaultBalance(envelope);
+        String every = SavingsDripRules.readEvery(conditions);
+        LocalDate start = budget.getStartDate();
+        LocalDate end = budget.getEndDate();
+        LocalDate today = now.toLocalDate();
+        if (left.signum() <= 0) {
+            finishSavingsDrip(envelope, conditions);
+            return;
+        }
+
+        Long goalId = parseLong(conditions.get("targetSavingsGoalId"));
+        String skipReason = savingsSweepSkipReason(goalId, budget.getUser().getId(), today);
+        if (skipReason != null) {
+            List<String> notes = new ArrayList<>();
+            markScheduledSavingsSweepSkipped(budget, envelope, conditions, left, skipReason, goalId, notes);
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("__title", "Money kept in " + (envelope.getName() != null ? envelope.getName() : "your envelope"));
+            payload.put("__message", String.join(" ", notes) + " You can spend it.");
+            outboxEventsToSave.add(buildOutboxEvent(NotificationType.SYSTEM, budget.getUser().getId(),
+                    budget.getId(), envelope.getId(), payload));
+            return;
+        }
+
+        int daysLeft = Math.max(1, SavingsDripRules.daysLeft(start, end, every, today));
+        BigDecimal share = SavingsDripRules.share(left, daysLeft);
+        try {
+            // savingsSweepSkipReason has already locked and checked the savings.
+            savingsService.sweepEnvelopeToSavings(budget.getUser().getId(), goalId, share,
+                    envelope.getName(), budget.getId(), envelope.getId());
+        } catch (Exception e) {
+            // Nothing moved. Try again in an hour; the share is worked out again then.
+            logger.error("Bit-by-bit move failed for envelope {} into savings {}", envelope.getId(), goalId, e);
+            LocalDateTime retry = now.plusHours(1);
+            envelope.setNextDisbursementAt(retry);
+            scheduledTaskRepository.save(new ScheduledTask(envelope.getId(), SavingsDripRules.TASK_TYPE, retry));
+            return;
+        }
+
+        envelope.setTotalRemainingAmount(safeAmount(envelope.getTotalRemainingAmount()).subtract(share));
+        envelope.setLastDisbursedAt(now);
+        LocalDateTime next = SavingsDripRules.nextRun(start, end, every, today.plusDays(1).atStartOfDay());
+        if (next == null || availableVaultBalance(envelope).signum() <= 0) {
+            finishSavingsDrip(envelope, conditions);
+            return;
+        }
+        envelope.setConditions(conditions);
+        envelope.setNextDisbursementAt(next);
+        scheduledTaskRepository.save(new ScheduledTask(envelope.getId(), SavingsDripRules.TASK_TYPE, next));
+    }
+
+    private void finishSavingsDrip(Envelope envelope, Map<String, Object> conditions) {
+        conditions.put("savingsSweepStatus", "COMPLETED");
+        envelope.setConditions(conditions);
+        envelope.setRemainingAmount(BigDecimal.ZERO);
+        envelope.setNextDisbursementAt(null);
+        envelope.setHasMatured(true);
     }
 
     private void markScheduledSavingsSweepSkipped(
@@ -563,7 +658,8 @@ public class BudgetLifeCycleManager {
     }
 
     private boolean isTimeReleasedEnvelope(String type) {
-        return "daily".equals(type) || "weekly".equals(type) || "dynamic".equals(type) || "interval".equals(type);
+        return "daily".equals(type) || "weekly".equals(type) || "dynamic".equals(type) || "interval".equals(type)
+                || MonthsReleaseRules.TYPE.equals(type);
     }
 
     private BigDecimal getPeriodLimit(Envelope envelope) {
@@ -1017,6 +1113,11 @@ public class BudgetLifeCycleManager {
                     logger.info("Scheduled auto-transfer for envelope {} after disbursement", envelope.getId());
                 }
                 break;
+            case SavingsDripRules.TASK_TYPE:
+                processSavingsDrip(budget, envelope, now, outboxEventsToSave);
+                envelopesToUpdate.add(envelope);
+                taskIdsToComplete.add(task.getId());
+                break;
             case "AUTO_TRANSFER":
                 // Runs after this batch commits (runAutoTransfer). RUNNING is never
                 // claimed again, so a crash cannot make the transfer happen twice.
@@ -1285,6 +1386,7 @@ public class BudgetLifeCycleManager {
             case "biannual":
             case "dynamic":
             case "interval":
+            case MonthsReleaseRules.TYPE:
 //                // 🛑 2. SAFETY CHECK FOR NEW ENVELOPES
 //                // If lastDisbursedAt is NULL (The Bug), assume it was created "Just Now" and fix the date
 //                // WITHOUT refunding/resetting the money.
@@ -1311,7 +1413,7 @@ public class BudgetLifeCycleManager {
                     refundLog.setTransactionType(TransactionType.ROLLOVER_REFUND); // Make sure this Enum exists!
                     refundLog.setReference("ROLLOVER-" + UUID.randomUUID().toString());
                     refundLog.setStatus(TransactionStatus.COMPLETED);
-                    refundLog.setDescription("interval".equals(type)
+                    refundLog.setDescription("interval".equals(type) || MonthsReleaseRules.TYPE.equals(type)
                             ? "Unspent funds returned to the vault"
                             : "Unspent daily funds returned to vault");
                     refundLog.setCreatedAt(now);
@@ -1484,6 +1586,23 @@ public class BudgetLifeCycleManager {
                     payload.put("nextAmount", String.format("%,.2f", limit));
                 }
             }
+            if (MonthsReleaseRules.TYPE.equalsIgnoreCase(type)) {
+                int everyMonths = MonthsReleaseRules.readEveryMonths(conditions);
+                boolean lastRelease = MonthsReleaseRules.nextDisbursement(
+                        budget.getStartDate(),
+                        budget.getEndDate(),
+                        now,
+                        now,
+                        MonthsReleaseRules.readTime(conditions),
+                        everyMonths,
+                        MonthsReleaseRules.readAnchorDate(conditions)
+                ) == null;
+                payload.put("everyMonths", everyMonths);
+                payload.put("monthsLast", lastRelease);
+                if (!lastRelease) {
+                    payload.put("nextAmount", String.format("%,.2f", limit));
+                }
+            }
             // Short words: "Transport: ₦6,000 is ready" / "Spend it by Sun, Dec 6, 11 PM."
             try {
                 String name = envelope.getName() != null ? envelope.getName() : "Envelope";
@@ -1623,6 +1742,19 @@ public class BudgetLifeCycleManager {
                         today,
                         IntervalReleaseRules.readIntervalDays(conditions),
                         intervalOrigin
+                );
+            }
+
+            case MonthsReleaseRules.TYPE: {
+                LocalDate origin = MonthsReleaseRules.readAnchorDate(conditions);
+                if (origin == null) {
+                    origin = budgetStart;
+                }
+                return MonthsReleaseRules.alreadyReleasedThisWindow(
+                        lastRunDate,
+                        today,
+                        MonthsReleaseRules.readEveryMonths(conditions),
+                        origin
                 );
             }
 
@@ -2018,6 +2150,22 @@ public class BudgetLifeCycleManager {
                     );
                 } catch (Exception e) {
                     logger.error("Error calculating interval release for envelope {}", envelope.getId(), e);
+                    return null;
+                }
+
+            case MonthsReleaseRules.TYPE:
+                try {
+                    return MonthsReleaseRules.nextDisbursement(
+                            budgetStart,
+                            budgetEnd,
+                            envelope.getLastDisbursedAt(),
+                            now,
+                            MonthsReleaseRules.readTime(conditions),
+                            MonthsReleaseRules.readEveryMonths(conditions),
+                            MonthsReleaseRules.readAnchorDate(conditions)
+                    );
+                } catch (Exception e) {
+                    logger.error("Error calculating months release for envelope {}", envelope.getId(), e);
                     return null;
                 }
 

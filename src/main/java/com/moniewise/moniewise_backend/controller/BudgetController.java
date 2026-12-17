@@ -63,6 +63,42 @@ public class BudgetController {
 
     private static final Logger logger = LoggerFactory.getLogger(BudgetController.class);
 
+    @Autowired
+    private com.moniewise.moniewise_backend.service.WaitingPlanService waitingPlanService;
+
+    /** Save a plan to start when the wallet covers it; starts it now if it already does. */
+    @PostMapping("/waiting")
+    public ResponseEntity<?> saveWaitingPlan(@Valid @RequestBody BudgetRequest request, Authentication authentication) {
+        String email = authentication.getName();
+        User user = userService.findByEmail(email);
+        if (user == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "User not found"));
+        }
+        if (!Boolean.TRUE.equals(user.getTncAccepted())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("error", "Please accept the Terms and Conditions to continue"));
+        }
+        try {
+            return ResponseEntity.ok(waitingPlanService.save(request, email));
+        } catch (AlreadySentException repeat) {
+            throw repeat;
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    /** The waiting plan and how much more it needs; NONE when there is none. */
+    @GetMapping("/waiting")
+    public ResponseEntity<?> getWaitingPlan(Authentication authentication) {
+        return ResponseEntity.ok(waitingPlanService.current(authentication.getName()));
+    }
+
+    @DeleteMapping("/waiting")
+    public ResponseEntity<?> cancelWaitingPlan(Authentication authentication) {
+        waitingPlanService.cancel(authentication.getName());
+        return ResponseEntity.ok(Map.of("status", "CANCELLED"));
+    }
+
     @PostMapping("/funding-preview")
     public ResponseEntity<?> previewBudgetFunding(@Valid @RequestBody BudgetRequest request,
                                                   Authentication authentication) {
