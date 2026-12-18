@@ -403,7 +403,7 @@ public class EnvelopeService {
             if (rawCause.contains("insufficient float")
                     || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
             }
             throw ex;
@@ -1272,8 +1272,11 @@ public class EnvelopeService {
             if (rawCause.contains("insufficient float")
                     || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
+            }
+            if (e instanceof com.moniewise.moniewise_backend.exception.TransferNotSentException notSent) {
+                throw notSent;
             }
             throw new RuntimeException("Transfer failed: " + e.getMessage());
         }

@@ -120,7 +120,7 @@ public class TransactionController {
     @PostMapping("/withdraw")
     public ResponseEntity<WithdrawalInitiationResponseDto> initiateWithdrawal(
             @AuthenticationPrincipal UserDetails userDetails,
-            @RequestBody WithdrawalRequest request,
+            @javax.validation.Valid @RequestBody WithdrawalRequest request,
             HttpServletRequest httpRequest) {
 
         String throttleKey = abuseProtectionService.buildKey(userDetails.getUsername(), httpRequest.getRemoteAddr());

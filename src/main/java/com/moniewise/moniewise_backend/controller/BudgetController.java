@@ -325,7 +325,7 @@ public class BudgetController {
     public ResponseEntity<?> topUpBudget(@PathVariable Long id, @RequestBody Map<String, Object> requestBody, Authentication authentication) {
         try {
             String email = authentication.getName();
-            Double amount = Double.valueOf(requestBody.get("amount").toString());
+            Double amount = com.moniewise.moniewise_backend.utils.RequestValues.amount(requestBody);
             budgetService.topUpBudget(id, amount, email);
             return ResponseEntity.ok("Budget topped up successfully");
         } catch (AlreadySentException repeat) {
@@ -347,8 +347,7 @@ public class BudgetController {
         try {
             String email = authentication.getName();
             String newName = (String) requestBody.get("new_name");
-            String newEndDateStr = (String) requestBody.get("new_end_date");
-            LocalDate newEndDate = LocalDate.parse(newEndDateStr);
+            LocalDate newEndDate = com.moniewise.moniewise_backend.utils.RequestValues.date(requestBody, "new_end_date", "Choose a new end date.");
             budgetService.extendBudget(id, newName, newEndDate, email);
             return ResponseEntity.ok("Budget extended successfully");
         } catch (IllegalArgumentException e) {

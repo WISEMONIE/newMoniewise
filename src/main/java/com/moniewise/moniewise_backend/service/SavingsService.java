@@ -687,7 +687,7 @@ public class SavingsService {
             if (rawCause.contains("insufficient float")
                     || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
             }
             throw ex;

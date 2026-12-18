@@ -721,7 +721,7 @@ public class WalletService {
             String rawCause = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
             if (rawCause.contains("insufficient float") || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
             }
             throw ex;
@@ -1785,7 +1785,7 @@ public class WalletService {
             if (rawMsg.contains("insufficient float")
                     || rawMsg.contains("insufficient balance")
                     || rawMsg.contains("not enough float")) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
             }
             throw e;

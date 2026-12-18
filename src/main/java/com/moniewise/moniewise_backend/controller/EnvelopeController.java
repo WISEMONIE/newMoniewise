@@ -45,8 +45,8 @@ public class EnvelopeController {
         System.out.println("POST /envelopes/" + id + "/move called");
         try {
             String email = authentication.getName();
-            Long targetId = Long.valueOf(requestBody.get("target_envelope_id").toString());
-            Double amount = Double.valueOf(requestBody.get("amount").toString());
+            Long targetId = com.moniewise.moniewise_backend.utils.RequestValues.id(requestBody, "target_envelope_id", "Choose where the money should go.");
+            Double amount = com.moniewise.moniewise_backend.utils.RequestValues.amount(requestBody);
             String withdrawalReason = (String) requestBody.getOrDefault("withdrawalReason", null);
 
             envelopeService.moveMoney(id, targetId, amount, email, withdrawalReason);
@@ -89,8 +89,9 @@ public class EnvelopeController {
             );
             return sentToBank(transfer);
 
-        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
-            // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
+        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException
+                 | com.moniewise.moniewise_backend.exception.TransferNotSentException blocked) {
+            // Freeze, review hold, first-day limit or a bank that did not take it: the global handler answers.
             throw blocked;
         } catch (IllegalArgumentException e) {
             logger.warn("Invalid transfer request for envelope {}: {}", id, e.getMessage());
@@ -253,6 +254,9 @@ public class EnvelopeController {
             Authentication authentication // Or however you get current user email
     ) {
         String email = authentication.getName(); // <--- Get email safely here
+        if (request.getSourceEnvelopeId() == null) throw new IllegalArgumentException("Choose an envelope to send from.");
+        if (request.getAmount() == null || request.getAmount().signum() <= 0) throw new IllegalArgumentException("Enter a valid amount.");
+        if (request.getRecipientIdentity() == null || request.getRecipientIdentity().isBlank()) throw new IllegalArgumentException("Choose who to send to.");
         return sentToFriend(envelopeService.transferToMonieWiseUser(request, email));
     }
 

@@ -7,6 +7,7 @@ import com.moniewise.moniewise_backend.entity.User;
 import com.moniewise.moniewise_backend.exception.WalletProvisioningException;
 import com.moniewise.moniewise_backend.psp.PaymentGateway;
 import com.moniewise.moniewise_backend.psp.TransferCheck;
+import com.moniewise.moniewise_backend.exception.TransferNotSentException;
 import com.moniewise.moniewise_backend.psp.TransferOutcomeUnknownException;
 import com.moniewise.moniewise_backend.psp.WalletTransactionStatement;
 import com.moniewise.moniewise_backend.psp.rubies.dto.*;
@@ -553,7 +554,8 @@ public class RubiesGateway implements PaymentGateway {
         if (RubiesReply.nothingWasSent(code)) {
             logger.error("[Rubies] Fund transfer FAILED: ref={} code={} msg={}",
                     reference, code, body.getResponseMessage());
-            throw new RuntimeException("Rubies transfer failed [" + code + "]: " + body.getResponseMessage());
+            throw new TransferNotSentException("Rubies transfer failed [" + code + "]: " + body.getResponseMessage(),
+                    TransferNotSentException.REFUSED, null);
         }
         if (!body.isSuccess() && !body.isPending()) {
             logger.error("[Rubies] Fund transfer UNCLEAR: ref={} code={} msg={} — the money stays held until the bank says",
@@ -591,7 +593,8 @@ public class RubiesGateway implements PaymentGateway {
             if (e instanceof ResourceAccessException && neverReachedTheBank(e)) {
                 logger.error("[Rubies] Fund transfer not sent, the bank could not be reached: ref={} error={}",
                         reference, e.getMessage());
-                throw new RuntimeException("We couldn't reach the bank, so nothing was sent. Please try again.", e);
+                throw new TransferNotSentException(
+                        TransferNotSentException.UNREACHABLE, TransferNotSentException.UNREACHABLE, e);
             }
             logger.error("[Rubies] Fund transfer UNKNOWN: ref={} error={} — the money stays held until the bank says",
                     reference, e.getMessage());
@@ -625,8 +628,9 @@ public class RubiesGateway implements PaymentGateway {
         if (doubt) {
             return new TransferOutcomeUnknownException("Rubies answered HTTP " + http + " [" + code + "]: " + message, e);
         }
-        return new RuntimeException("Rubies transfer failed [" + (code != null ? code : "HTTP " + http) + "]: "
-                + (message != null ? message : "the bank did not accept the request"), e);
+        return new TransferNotSentException("Rubies transfer failed [" + (code != null ? code : "HTTP " + http) + "]: "
+                + (message != null ? message : "the bank did not accept the request"),
+                TransferNotSentException.REFUSED, e);
     }
 
     /**

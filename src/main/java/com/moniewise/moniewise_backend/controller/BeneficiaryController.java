@@ -39,7 +39,11 @@ public class BeneficiaryController {
 
         try {
             User user = userService.findByEmail(email);
-            beneficiaryService.addBeneficiary(user.getId(), payload.get("email"), payload.get("alias"));
+            String friend = com.moniewise.moniewise_backend.utils.RequestValues.text(payload, "email", "Enter their Wisemonie email.");
+            if (userService.findByEmailOrPhone(friend).isEmpty()) {
+                throw new IllegalArgumentException("We could not find a Wisemonie account with that email.");
+            }
+            beneficiaryService.addBeneficiary(user.getId(), friend, payload.get("alias"));
             abuseProtectionService.recordSuccess(AbuseProtectionService.BENEFICIARY_ADD, throttleKey);
             return ResponseEntity.ok("Beneficiary saved successfully");
         } catch (RuntimeException e) {

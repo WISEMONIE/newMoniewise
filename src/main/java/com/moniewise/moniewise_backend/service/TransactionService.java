@@ -293,7 +293,7 @@ public class TransactionService {
 
     public TransactionDetailResponse getTransactionDetail(Long transactionId, Long userId) {
         TransactionLog log = transactionLogRepo.findById(transactionId)
-                .orElseThrow(() -> new RuntimeException("Transaction not found"));
+                .orElseThrow(() -> new com.moniewise.moniewise_backend.exception.ResourceNotFoundException("Transaction not found"));
 
         if (!log.getUserId().equals(userId)) {
             throw new SecurityException("Access denied");

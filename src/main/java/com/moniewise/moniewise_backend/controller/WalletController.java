@@ -388,8 +388,9 @@ public class WalletController {
         try {
             String email = authentication.getName();
             return EnvelopeController.sentToFriend(walletService.transferFromWalletToUser(request, email));
-        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
-            // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
+        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException
+                 | com.moniewise.moniewise_backend.exception.TransferNotSentException blocked) {
+            // Freeze, review hold, first-day limit or a bank that did not take it: the global handler answers.
             throw blocked;
         } catch (IllegalArgumentException | javax.persistence.EntityNotFoundException e) {
             return ResponseEntity.badRequest().body(Map.of("status", "error", "message", e.getMessage()));
@@ -436,8 +437,9 @@ public class WalletController {
                     "message", "Transfer initiated. You will be notified once confirmed.",
                     "data", withdrawalData
             ));
-        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
-            // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
+        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException
+                 | com.moniewise.moniewise_backend.exception.TransferNotSentException blocked) {
+            // Freeze, review hold, first-day limit or a bank that did not take it: the global handler answers.
             throw blocked;
         } catch (IllegalArgumentException | IllegalStateException e) {
             abuseProtectionService.recordFailure(AbuseProtectionService.WALLET_WITHDRAW, throttleKey);
