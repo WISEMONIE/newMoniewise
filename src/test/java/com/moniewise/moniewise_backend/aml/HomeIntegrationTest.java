@@ -251,6 +251,19 @@ class HomeIntegrationTest {
         assertEquals(0, new BigDecimal("3000").compareTo(card.get("spentAmount").decimalValue()), card.toString());
     }
 
+    /** The list and the budget's own page must be able to say the same amount left. */
+    @Test
+    void theBudgetCardSaysHowMuchIsBeingSent() throws Exception {
+        JsonNode before = ok("/home").at("/dashboard/budgets/active/0");
+        assertEquals(0, BigDecimal.ZERO.compareTo(before.get("beingSent").decimalValue()), before.toString());
+        jdbc.update("UPDATE envelopes SET held_amount = 1500.50 WHERE budget_id IN (SELECT id FROM budgets WHERE user_id = ?)", customer.getId());
+
+        JsonNode card = ok("/home").at("/dashboard/budgets/active/0");
+        assertEquals(0, new BigDecimal("1500.50").compareTo(card.get("beingSent").decimalValue()), card.toString());
+        assertEquals(0, before.get("remainingAmount").decimalValue().compareTo(card.get("remainingAmount").decimalValue()), card.toString());
+        assertEquals(0, BigDecimal.ZERO.compareTo(card.get("spentAmount").decimalValue()), card.toString());
+    }
+
     @Test
     void onlyTheSignedInUserSeesTheirOwnHome() throws Exception {
         assertEquals(401, call("/home", null).getStatus());

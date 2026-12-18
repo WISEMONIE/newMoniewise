@@ -49,7 +49,7 @@ public interface BudgetRepository extends JpaRepository<Budget, Long> {
 
     // What is left comes from the envelopes: the budget's own figure misses transfers to friends.
     @Query("SELECT b.id, b.name, b.status, b.startDate, b.endDate, b.allocatedAmount, COUNT(e.id), " +
-            "COALESCE(SUM(e.totalRemainingAmount), b.remainingAmount) " +
+            "COALESCE(SUM(e.totalRemainingAmount), b.remainingAmount), COALESCE(SUM(e.heldAmount), 0) " +
             "FROM Budget b LEFT JOIN b.envelopes e " +
             "WHERE b.user.id = :userId " +
             "GROUP BY b.id, b.name, b.status, b.startDate, b.endDate, b.allocatedAmount, b.remainingAmount, b.createdAt " +

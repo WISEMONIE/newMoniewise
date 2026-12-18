@@ -1657,6 +1657,9 @@ public class BudgetService {
             budgetSummary.put("envelopeCount", envelopeCount);
             budgetSummary.put("remainingAmount", remainingAmount);
             budgetSummary.put("spentAmount", spentAmount);
+            // Transfers on their way are still inside remainingAmount. Apps add that figure up
+            // into the total balance, so it stays as it is and this says how much of it is going.
+            budgetSummary.put("beingSent", row[8]);
             budgetSummary.put("isFunded", status == BudgetStatus.ACTIVE || status == BudgetStatus.SCHEDULED);
 
             if (status == BudgetStatus.SCHEDULED) {
