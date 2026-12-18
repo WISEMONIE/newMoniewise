@@ -20,7 +20,7 @@ public final class ReleaseCopy {
     /** Remind this long before the next release. */
     public static final Duration REMINDER_LEAD = Duration.ofHours(3);
     /** Plans whose leftover moves at the next release. Daily is left out: a push every day is too many. */
-    private static final Set<String> REMINDER_PLANS = Set.of("dynamic", "interval", "weekly");
+    private static final Set<String> REMINDER_PLANS = Set.of("dynamic", "interval", "weekly", MonthsReleaseRules.TYPE);
 
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.ENGLISH);
 

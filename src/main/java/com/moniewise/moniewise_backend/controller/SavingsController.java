@@ -131,6 +131,17 @@ public class SavingsController {
      * POST: Withdraw from a matured savings goal to the wallet.
      * Optional body {"amount": ...} = partial withdrawal; no body = full payout.
      */
+    /** Money in and out of this savings, newest first. */
+    @GetMapping("/{id}/history")
+    public ResponseEntity<?> history(@PathVariable("id") Long savingsGoalId, Principal principal) {
+        try {
+            User user = currentUser(principal.getName());
+            return ResponseEntity.ok(savingsService.history(user.getId(), savingsGoalId));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(e.getMessage());
+        }
+    }
+
     @PostMapping("/{id}/withdraw")
     public ResponseEntity<?> withdrawSavings(
             @PathVariable("id") Long savingsGoalId,
@@ -141,8 +152,9 @@ public class SavingsController {
             SavingsGoal result = savingsService.withdrawSavings(
                     user.getId(), savingsGoalId, body != null ? body.getAmount() : null);
             return ResponseEntity.ok(result);
-        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
-            // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
+        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException
+                 | com.moniewise.moniewise_backend.exception.TransferNotSentException blocked) {
+            // Freeze, review hold, first-day limit or a bank that did not take it: the global handler answers.
             throw blocked;
         } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
             logger.warn("Withdrawal failed for {}: {}", principal.getName(), e.getMessage());
@@ -166,8 +178,9 @@ public class SavingsController {
         try {
             User user = currentUser(principal.getName());
             return sent(savingsService.transferSavingsToBank(user.getId(), savingsGoalId, request));
-        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
-            // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
+        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException
+                 | com.moniewise.moniewise_backend.exception.TransferNotSentException blocked) {
+            // Freeze, review hold, first-day limit or a bank that did not take it: the global handler answers.
             throw blocked;
         } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
             logger.warn("Savings bank transfer failed for {}: {}", principal.getName(), e.getMessage());
@@ -189,8 +202,9 @@ public class SavingsController {
         try {
             User user = currentUser(principal.getName());
             return sent(savingsService.transferSavingsToUser(user.getId(), savingsGoalId, request));
-        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException blocked) {
-            // Freeze, review hold or first-day limit: the global handler adds the code the app reads.
+        } catch (com.moniewise.moniewise_backend.aml.OutflowBlockedException
+                 | com.moniewise.moniewise_backend.exception.TransferNotSentException blocked) {
+            // Freeze, review hold, first-day limit or a bank that did not take it: the global handler answers.
             throw blocked;
         } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
             logger.warn("Savings P2P failed for {}: {}", principal.getName(), e.getMessage());

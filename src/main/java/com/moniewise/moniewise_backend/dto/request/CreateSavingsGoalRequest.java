@@ -32,6 +32,12 @@ public class CreateSavingsGoalRequest {
     private Boolean remindWeek;
     private Boolean remindDayBefore;
     private Boolean remindMorning;
+    /** WEEK, TWO_WEEKS, MONTH or NONE. */
+    private String remindEvery;
+    private Integer remindDay;
+    private java.math.BigDecimal remindAmount;
+    /** Any of 25, 50, 75. */
+    private java.util.List<Integer> cheerMarks;
 
     /** The create sheet must send true. The server refuses the event otherwise. */
     private Boolean termsAccepted;
@@ -67,4 +73,13 @@ public class CreateSavingsGoalRequest {
 
     public Boolean getTermsAccepted() { return termsAccepted; }
     public void setTermsAccepted(Boolean termsAccepted) { this.termsAccepted = termsAccepted; }
+
+    public String getRemindEvery() { return remindEvery; }
+    public void setRemindEvery(String remindEvery) { this.remindEvery = remindEvery; }
+    public Integer getRemindDay() { return remindDay; }
+    public void setRemindDay(Integer remindDay) { this.remindDay = remindDay; }
+    public java.math.BigDecimal getRemindAmount() { return remindAmount; }
+    public void setRemindAmount(java.math.BigDecimal remindAmount) { this.remindAmount = remindAmount; }
+    public java.util.List<Integer> getCheerMarks() { return cheerMarks; }
+    public void setCheerMarks(java.util.List<Integer> cheerMarks) { this.cheerMarks = cheerMarks; }
 }

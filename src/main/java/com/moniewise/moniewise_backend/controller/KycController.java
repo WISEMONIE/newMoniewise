@@ -7,6 +7,7 @@ import com.moniewise.moniewise_backend.dto.request.BvnVerifyRequest;
 import com.moniewise.moniewise_backend.dto.response.BvnStateDto;
 import com.moniewise.moniewise_backend.dto.response.BvnVerificationResultDto;
 import com.moniewise.moniewise_backend.service.BvnConfirmationService;
+import com.moniewise.moniewise_backend.service.BvnWaitingService;
 import com.moniewise.moniewise_backend.service.KycService;
 import com.moniewise.moniewise_backend.service.UserService;
 import com.moniewise.moniewise_backend.service.WalletOpeningService;
@@ -25,15 +26,18 @@ public class KycController {
     private final UserService userService;
     private final WalletOpeningService walletOpeningService;
     private final BvnConfirmationService bvnConfirmationService;
+    private final BvnWaitingService bvnWaitingService;
 
     public KycController(KycService kycService,
                          UserService userService,
                          WalletOpeningService walletOpeningService,
-                         BvnConfirmationService bvnConfirmationService) {
+                         BvnConfirmationService bvnConfirmationService,
+                         BvnWaitingService bvnWaitingService) {
         this.kycService = kycService;
         this.userService = userService;
         this.walletOpeningService = walletOpeningService;
         this.bvnConfirmationService = bvnConfirmationService;
+        this.bvnWaitingService = bvnWaitingService;
     }
 
     /**
@@ -85,21 +89,21 @@ public class KycController {
             @Valid @RequestBody BvnVerifyRequest request) {
         Long userId = userService.getRequiredUserIdByEmail(userDetails.getUsername());
         if (request.isAskFirst()) {
-            return ResponseEntity.ok(bvnConfirmationService.check(
+            return ResponseEntity.ok(remembering(userId, request, () -> bvnConfirmationService.check(
                     userId,
                     request.getBvn(),
                     request.getFirstName(),
                     request.getLastName(),
-                    request.getDateOfBirth()));
+                    request.getDateOfBirth())));
         }
         // email + phone come from the authenticated user's record. The client
         // sends the BVN, and the name fields only when the fallback needs them.
-        BvnVerificationResultDto result = kycService.verifyBvnWithProvider(
+        BvnVerificationResultDto result = remembering(userId, request, () -> kycService.verifyBvnWithProvider(
                 userId,
                 request.getBvn(),
                 request.getFirstName(),
                 request.getLastName(),
-                request.getDateOfBirth());
+                request.getDateOfBirth()));
         // A verified BVN opens the account in this same request, so the app
         // closing cannot leave the user without one. Saving the profile never
         // opens an account. A bank failure does not fail the check: the
@@ -107,6 +111,12 @@ public class KycController {
         // customer-safe reason and whether "Try again" can help.
         result.setWallet(walletOpeningService.openAfterBvnCheck(userId).toResponse());
         return ResponseEntity.ok(result);
+    }
+
+    /** When both BVN services are down, the customer is told once they are back. */
+    private <T> T remembering(Long userId, BvnVerifyRequest request, java.util.function.Supplier<T> check) {
+        return bvnWaitingService.remembering(userId, request.getBvn(), request.getFirstName(),
+                request.getLastName(), request.getDateOfBirth(), check);
     }
 
     /**

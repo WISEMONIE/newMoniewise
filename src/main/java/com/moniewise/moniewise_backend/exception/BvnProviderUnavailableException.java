@@ -15,11 +15,23 @@ public class BvnProviderUnavailableException extends RuntimeException {
     public static final String CLIENT_MESSAGE =
             "We could not check your BVN right now. Please try again in a few minutes.";
 
+    private boolean willTell;
+
     public BvnProviderUnavailableException(String providerDetail) {
         super("BVN provider could not complete the check: " + providerDetail);
     }
 
     public BvnProviderUnavailableException(String providerDetail, Throwable cause) {
         super("BVN provider could not complete the check: " + providerDetail, cause);
+    }
+
+    /** We saved their place: a notification and an email will follow when the check works again. */
+    public BvnProviderUnavailableException willTell() {
+        this.willTell = true;
+        return this;
+    }
+
+    public boolean isWillTell() {
+        return willTell;
     }
 }

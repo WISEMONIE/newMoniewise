@@ -16,6 +16,12 @@ public class UpdateSavingsGoalRequest {
     private Boolean remindWeek;
     private Boolean remindDayBefore;
     private Boolean remindMorning;
+    /** WEEK, TWO_WEEKS, MONTH or NONE. */
+    private String remindEvery;
+    private Integer remindDay;
+    private java.math.BigDecimal remindAmount;
+    /** Any of 25, 50, 75. */
+    private java.util.List<Integer> cheerMarks;
 
     public String getName() { return name; }
     public void setName(String name) { this.name = name; }
@@ -37,4 +43,13 @@ public class UpdateSavingsGoalRequest {
 
     public Boolean getRemindMorning() { return remindMorning; }
     public void setRemindMorning(Boolean remindMorning) { this.remindMorning = remindMorning; }
+
+    public String getRemindEvery() { return remindEvery; }
+    public void setRemindEvery(String remindEvery) { this.remindEvery = remindEvery; }
+    public Integer getRemindDay() { return remindDay; }
+    public void setRemindDay(Integer remindDay) { this.remindDay = remindDay; }
+    public java.math.BigDecimal getRemindAmount() { return remindAmount; }
+    public void setRemindAmount(java.math.BigDecimal remindAmount) { this.remindAmount = remindAmount; }
+    public java.util.List<Integer> getCheerMarks() { return cheerMarks; }
+    public void setCheerMarks(java.util.List<Integer> cheerMarks) { this.cheerMarks = cheerMarks; }
 }

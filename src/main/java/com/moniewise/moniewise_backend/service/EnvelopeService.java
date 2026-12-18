@@ -403,7 +403,7 @@ public class EnvelopeService {
             if (rawCause.contains("insufficient float")
                     || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
             }
             throw ex;
@@ -783,7 +783,11 @@ public class EnvelopeService {
                     String timeStr = (String) conditions.get("disbursementTime");
                     try {
                         LocalTime startTime = LocalTime.parse(timeStr);
-                        if (!createdToday && now.toLocalTime().isBefore(startTime)) {
+                        // Made today and not opened yet (made before the opening time):
+                        // stays shut until the scheduled release, like any other day.
+                        // Made today and opened at creation: stays open.
+                        boolean openedToday = createdToday && envelope.getLastDisbursedAt() != null;
+                        if (!openedToday && now.toLocalTime().isBefore(startTime)) {
                             return BigDecimal.ZERO;
                         }
                     } catch (DateTimeParseException e) {
@@ -794,6 +798,7 @@ public class EnvelopeService {
                 break;
 
             case "interval":
+            case MonthsReleaseRules.TYPE:
                 LocalTime intervalTime = IntervalReleaseRules.readTime(conditions);
                 if (envelope.getLastDisbursedAt() == null) {
                     LocalDate intervalStart = budget.getStartDate() != null
@@ -1060,13 +1065,15 @@ public class EnvelopeService {
                 if (conditions.containsKey("disbursementTime")) {
                     String dailyTimeStr = (String) conditions.get("disbursementTime");
                     LocalTime startTime = LocalTime.parse(dailyTimeStr);
-                    if (!createdToday && now.toLocalTime().isBefore(startTime)) {
+                    boolean openedToday = createdToday && source.getLastDisbursedAt() != null;
+                    if (!openedToday && now.toLocalTime().isBefore(startTime)) {
                         throw new IllegalArgumentException("Daily funds are locked until " + startTime);
                     }
                 }
                 break;
 
             case "interval":
+            case MonthsReleaseRules.TYPE:
                 if (source.getLastDisbursedAt() == null) {
                     LocalTime intervalTime = IntervalReleaseRules.readTime(conditions);
                     LocalDate intervalStart = budget.getStartDate() != null
@@ -1265,8 +1272,11 @@ public class EnvelopeService {
             if (rawCause.contains("insufficient float")
                     || rawCause.contains("not enough float")
                     || (rawCause.contains("insufficient balance") && rawCause.contains("rubies"))) {
-                throw new RuntimeException(
+                throw new com.moniewise.moniewise_backend.exception.TransferNotSentException(
                         "Transfer temporarily unavailable. Please try again in a few minutes or contact support.");
+            }
+            if (e instanceof com.moniewise.moniewise_backend.exception.TransferNotSentException notSent) {
+                throw notSent;
             }
             throw new RuntimeException("Transfer failed: " + e.getMessage());
         }
@@ -1645,7 +1655,8 @@ public class EnvelopeService {
                 : (budget.getDurationDays() != null ? budget.getDurationDays() : 30L);
         if (budgetDurationDays <= 0) budgetDurationDays = 1;
 
-        validateEnvelopeConditions(request, amount, (int) budgetDurationDays);
+        validateEnvelopeConditions(request, amount, (int) budgetDurationDays,
+                budget.getStartDate(), budget.getEndDate());
 
         Map<String, Object> conditions = request.getConditions();
         if (conditions != null) {
@@ -1654,6 +1665,10 @@ public class EnvelopeService {
                 // A new envelope always counts from the budget start. The anchor
                 // is written only when someone later edits the gap.
                 conditions.remove("intervalAnchorDate");
+            }
+            if (MonthsReleaseRules.TYPE.equalsIgnoreCase(String.valueOf(conditions.getOrDefault("type", "")))) {
+                // Openings always count from the budget start.
+                conditions.remove(MonthsReleaseRules.ANCHOR_KEY);
             }
         }
         String type = "standard";
@@ -1670,6 +1685,7 @@ public class EnvelopeService {
                     conditions.putIfAbsent("gracePeriodMinutes", 30);
                     break;
                 case "interval":
+                case MonthsReleaseRules.TYPE:
                     conditions.putIfAbsent("gracePeriodMinutes", 30);
                     break;
                 case "safe_lock":
@@ -1709,7 +1725,8 @@ public class EnvelopeService {
         } else if ("emergency".equalsIgnoreCase(typez)) {
             envelope.setRemainingAmount(amount);
         } else if ("daily".equalsIgnoreCase(typez) || "weekly".equalsIgnoreCase(typez)
-                || "dynamic".equalsIgnoreCase(typez) || "interval".equalsIgnoreCase(typez)) {
+                || "dynamic".equalsIgnoreCase(typez) || "interval".equalsIgnoreCase(typez)
+                || MonthsReleaseRules.TYPE.equalsIgnoreCase(typez)) {
             boolean firstDisbursementIsToday = firstDisbursement != null
                     && firstDisbursement.toLocalDate().isEqual(now.toLocalDate());
             if (firstDisbursementIsToday) {
@@ -1781,7 +1798,17 @@ public class EnvelopeService {
                     "This envelope releases every few days. Update Wisemonie to change that release plan.");
         }
 
-        validateEnvelopeConditions(request, envelope.getAmount(), (int) updDuration);
+        validateEnvelopeConditions(request, envelope.getAmount(), (int) updDuration,
+                b.getStartDate(), b.getEndDate());
+        if (MonthsReleaseRules.TYPE.equalsIgnoreCase(updatedType) && b.getEndDate() != null
+                && b.getStartDate() != null) {
+            int everyMonths = MonthsReleaseRules.readEveryMonths(incoming);
+            LocalDate today = fetchCurrentDateTimeFromDatabase().toLocalDate();
+            LocalDate from = b.getStartDate().isAfter(today) ? b.getStartDate() : today;
+            if (MonthsReleaseRules.releaseCountOnGrid(b.getStartDate(), from, b.getEndDate(), everyMonths) < 1) {
+                throw new IllegalArgumentException("No opening day is left in this plan for that choice.");
+            }
+        }
 
         Map<String, Object> nextConditions = new HashMap<>();
         if (incoming != null) {
@@ -1814,11 +1841,17 @@ public class EnvelopeService {
         if ("interval".equalsIgnoreCase(updatedType)) {
             recalculateTargetEnvelopeLimit(envelope, b);
             keepOpenIntervalPocket(envelope, b, previousPocket);
+        } else if (MonthsReleaseRules.TYPE.equalsIgnoreCase(updatedType)) {
+            nextConditions.remove(MonthsReleaseRules.ANCHOR_KEY);
+            recalculateTargetEnvelopeLimit(envelope, b);
+            keepOpenMonthsPocket(envelope, b, previousPocket);
         } else {
             envelope.setRemainingAmount(getPeriodLimit(envelope.getConditions()));
         }
         envelopeRepository.save(envelope);
-        if (("interval".equalsIgnoreCase(storedType) || "interval".equalsIgnoreCase(updatedType))
+        if (("interval".equalsIgnoreCase(storedType) || "interval".equalsIgnoreCase(updatedType)
+                || MonthsReleaseRules.TYPE.equalsIgnoreCase(storedType)
+                || MonthsReleaseRules.TYPE.equalsIgnoreCase(updatedType))
                 && b.getStatus() == BudgetStatus.ACTIVE) {
             budgetLifeCycleManager.scheduleDynamicTasks(envelope);
         }
@@ -2159,7 +2192,7 @@ public class EnvelopeService {
         Map<String, Object> conditions = envelope.getConditions();
         if (conditions != null && conditions.containsKey("type")) {
             String type = conditions.get("type").toString();
-            if (List.of("daily", "weekly", "dynamic", "interval").contains(type)) {
+            if (List.of("daily", "weekly", "dynamic", "interval", MonthsReleaseRules.TYPE).contains(type)) {
                 envelope.setRemainingAmount(getPeriodLimit(conditions));
                 envelopeRepository.save(envelope);
             }
@@ -2180,7 +2213,7 @@ public class EnvelopeService {
     private void recalculateTargetEnvelopeLimit(Envelope envelope, Budget budget, boolean countThisOffGridMorning) {
         String type = (String) envelope.getConditions().get("type");
         if (type == null) return;
-        if (!Set.of("daily", "weekly", "dynamic", "interval").contains(type)) {
+        if (!Set.of("daily", "weekly", "dynamic", "interval", MonthsReleaseRules.TYPE).contains(type)) {
             return;
         }
 
@@ -2224,6 +2257,17 @@ public class EnvelopeService {
                         && !IntervalReleaseRules.isOnGrid(origin, effectiveStart, intervalDays)) {
                     remainingUnits += 1;
                 }
+                if (remainingUnits <= 0) remainingUnits = 1;
+                newLimit = totalRemaining.divide(BigDecimal.valueOf(remainingUnits), 2, RoundingMode.HALF_UP);
+            }
+            case MonthsReleaseRules.TYPE -> {
+                int everyMonths = MonthsReleaseRules.readEveryMonths(envelope.getConditions());
+                if (everyMonths < 1) everyMonths = 1;
+                LocalDate origin = MonthsReleaseRules.readAnchorDate(envelope.getConditions());
+                if (origin == null) {
+                    origin = budget.getStartDate() != null ? budget.getStartDate() : effectiveStart;
+                }
+                remainingUnits = MonthsReleaseRules.releaseCountOnGrid(origin, effectiveStart, budgetEnd, everyMonths);
                 if (remainingUnits <= 0) remainingUnits = 1;
                 newLimit = totalRemaining.divide(BigDecimal.valueOf(remainingUnits), 2, RoundingMode.HALF_UP);
             }
@@ -2351,6 +2395,29 @@ public class EnvelopeService {
         envelope.setRemainingAmount(pocket.min(newLimit));
     }
 
+    /** Same rule as every few days: an open window keeps its money; otherwise the pocket is capped. */
+    private void keepOpenMonthsPocket(Envelope envelope, Budget budget, BigDecimal previousPocket) {
+        LocalDateTime now = fetchCurrentDateTimeFromDatabase();
+        Map<String, Object> conditions = envelope.getConditions();
+        BigDecimal pocket = previousPocket == null ? BigDecimal.ZERO : previousPocket;
+        BigDecimal newLimit = getPeriodLimit(conditions);
+        if (envelope.getLastDisbursedAt() == null) {
+            LocalDate start = budget.getStartDate() != null ? budget.getStartDate() : now.toLocalDate();
+            if (now.isBefore(start.atTime(MonthsReleaseRules.readTime(conditions)))) {
+                envelope.setRemainingAmount(BigDecimal.ZERO);
+                return;
+            }
+            envelope.setRemainingAmount(pocket.min(newLimit));
+            return;
+        }
+        boolean windowOpen = MonthsReleaseRules.alreadyReleasedThisWindow(
+                envelope.getLastDisbursedAt().toLocalDate(),
+                now.toLocalDate(),
+                MonthsReleaseRules.readEveryMonths(conditions),
+                budget.getStartDate());
+        envelope.setRemainingAmount(windowOpen ? pocket : pocket.min(newLimit));
+    }
+
     private String getSafeName(User user) {
         if (user.getProfileData() != null) {
             Object nameObj = user.getProfileData().getOrDefault("fullName", user.getProfileData().get("name"));
@@ -2389,7 +2456,9 @@ public class EnvelopeService {
      */
     private void validateEnvelopeConditions(EnvelopeRequest request,
                                              BigDecimal allocatedAmount,
-                                             int budgetDurationDays) {
+                                             int budgetDurationDays,
+                                             LocalDate budgetStart,
+                                             LocalDate budgetEnd) {
         Map<String, Object> conditions = request.getConditions();
         if (conditions == null || !conditions.containsKey("type")) {
             throw new IllegalArgumentException("Envelope conditions must include 'type'");
@@ -2429,6 +2498,15 @@ public class EnvelopeService {
         if ("interval".equals(type)) {
             IntervalReleaseRules.validate(budgetDurationDays, IntervalReleaseRules.readIntervalDays(conditions));
         }
+        if (MonthsReleaseRules.TYPE.equals(type)) {
+            LocalDate start = budgetStart;
+            LocalDate end = budgetEnd;
+            if (start == null || end == null) {
+                start = LocalDate.now();
+                end = start.plusDays(Math.max(0, budgetDurationDays - 1));
+            }
+            MonthsReleaseRules.validate(start, end, MonthsReleaseRules.readEveryMonths(conditions));
+        }
 
         // ── Structural field validation ───────────────────────────────────────────
         switch (type) {
@@ -2459,6 +2537,19 @@ public class EnvelopeService {
                 }
                 if (!conditions.containsKey("disbursementTime")) {
                     throw new IllegalArgumentException("Every few days must include 'disbursementTime'");
+                }
+                try {
+                    LocalTime.parse(conditions.get("disbursementTime").toString());
+                } catch (DateTimeParseException e) {
+                    throw new IllegalArgumentException("Invalid disbursementTime format: " + conditions.get("disbursementTime"));
+                }
+                break;
+            case MonthsReleaseRules.TYPE:
+                if (!conditions.containsKey("limit") || !(conditions.get("limit") instanceof Number)) {
+                    throw new IllegalArgumentException("Monthly or longer must include a numeric 'limit'");
+                }
+                if (!conditions.containsKey("disbursementTime")) {
+                    throw new IllegalArgumentException("Monthly or longer must include 'disbursementTime'");
                 }
                 try {
                     LocalTime.parse(conditions.get("disbursementTime").toString());
@@ -2535,13 +2626,14 @@ public class EnvelopeService {
             if ("daily".equals(type)) {
                 if (conditions.containsKey("disbursementTime")) {
                     LocalTime startTime = LocalTime.parse((String) conditions.get("disbursementTime"));
-                    // STRICT: If not created today AND time is early -> HIDE MONEY
-                    if (!createdToday && now.toLocalTime().isBefore(startTime)) {
+                    // Early in the day nothing shows, unless the share opened when it was made today.
+                    boolean openedToday = createdToday && envelope.getLastDisbursedAt() != null;
+                    if (!openedToday && now.toLocalTime().isBefore(startTime)) {
                         return BigDecimal.ZERO;
                     }
                 }
             }
-            else if ("interval".equals(type)) {
+            else if ("interval".equals(type) || MonthsReleaseRules.TYPE.equals(type)) {
                 if (envelope.getLastDisbursedAt() == null && conditions.containsKey("disbursementTime")) {
                     LocalTime startTime = IntervalReleaseRules.readTime(conditions);
                     LocalDate intervalStart = budget.getStartDate() != null

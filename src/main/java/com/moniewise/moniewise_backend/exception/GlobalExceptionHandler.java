@@ -8,11 +8,17 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
@@ -58,6 +64,7 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                 "status", HttpStatus.SERVICE_UNAVAILABLE.value(),
                 "code", BvnProviderUnavailableException.CODE,
+                "willTell", ex.isWillTell(),
                 "error", BvnProviderUnavailableException.CLIENT_MESSAGE,
                 "message", BvnProviderUnavailableException.CLIENT_MESSAGE,
                 "timestamp", LocalDateTime.now().toString()
@@ -186,6 +193,41 @@ public class GlobalExceptionHandler {
         body.put("message", ex.getMessage());
         body.put("timestamp", LocalDateTime.now());
         return ResponseEntity.status(ex.getStatus()).body(body);
+    }
+
+    /** The bank was away or said no, and the money is back. The app then asks /transfers/{code}/close. */
+    @ExceptionHandler(TransferNotSentException.class)
+    public ResponseEntity<Map<String, Object>> handleTransferNotSent(TransferNotSentException ex, WebRequest request) {
+        logger.warn("Transfer not sent on {}: {}", request.getDescription(false), ex.getMessage());
+        return answer(HttpStatus.SERVICE_UNAVAILABLE, TransferNotSentException.CODE, ex.getUserMessage());
+    }
+
+    @ExceptionHandler({ResourceNotFoundException.class, javax.persistence.EntityNotFoundException.class})
+    public ResponseEntity<Map<String, Object>> handleNotFound(RuntimeException ex) {
+        return answer(HttpStatus.NOT_FOUND, "NOT_FOUND", ex.getMessage() != null ? ex.getMessage() : "We could not find that.");
+    }
+
+    /** An address this version of the server does not have, for example when the app is newer. */
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<Map<String, Object>> handleNotSupported(HttpRequestMethodNotSupportedException ex, WebRequest request) {
+        logger.warn("{} on {}", ex.getMessage(), request.getDescription(false));
+        return answer(HttpStatus.METHOD_NOT_ALLOWED, "NOT_AVAILABLE", "This is not available right now. Please try again later.");
+    }
+
+    /** A request we cannot read: something is missing, or is not the kind of value we asked for. */
+    @ExceptionHandler({ServletRequestBindingException.class, MissingServletRequestPartException.class,
+            HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class,
+            HttpMediaTypeNotSupportedException.class,
+            org.springframework.web.multipart.MultipartException.class})
+    public ResponseEntity<Map<String, Object>> handleUnreadable(Exception ex, WebRequest request) {
+        logger.warn("Unreadable request on {}: {}", request.getDescription(false), ex.getClass().getSimpleName());
+        return answer(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "Something in this request is missing or not right. Please check it and try again.");
+    }
+
+    private static ResponseEntity<Map<String, Object>> answer(HttpStatus status, String code, String message) {
+        return ResponseEntity.status(status).body(Map.of(
+                "status", status.value(), "code", code, "error", message, "message", message,
+                "timestamp", LocalDateTime.now()));
     }
 
     @ExceptionHandler(WalletProvisioningException.class)

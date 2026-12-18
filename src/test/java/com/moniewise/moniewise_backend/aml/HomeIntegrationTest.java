@@ -102,7 +102,7 @@ class HomeIntegrationTest {
     private String token;
 
     @BeforeEach
-    void customerWithABudget() {
+    void customerWithABudget() throws Exception {
         customer = newUser("ADA OBI");
         token = signIn(customer);
         giveWallet(customer, "9" + ThreadLocalRandom.current().nextLong(100_000_000L, 999_999_999L), "100000");
@@ -119,6 +119,7 @@ class HomeIntegrationTest {
         r.setEnvelopes(List.of(food));
         r.setTermsAccepted(true);
         budgets.createBudget(r, customer.getEmail());
+        waitForTheBudgetNotice();
     }
 
     private User newUser(String name) {
@@ -146,6 +147,20 @@ class HomeIntegrationTest {
 
     private String signIn(User u) {
         return jwt.generateToken(userService.buildUserDetails(u), sessions.createSession(u));
+    }
+
+    /**
+     * "Your budget is ready" is saved in the background. Arriving later it would
+     * change the count between two calls, or use a spy while a test sets it up.
+     */
+    private void waitForTheBudgetNotice() throws InterruptedException {
+        for (int i = 0; i < 100; i++) {
+            Integer saved = jdbc.queryForObject(
+                    "SELECT count(*) FROM notifications WHERE user_id = ?", Integer.class, customer.getId());
+            if (saved != null && saved > 0) break;
+            Thread.sleep(100);
+        }
+        Thread.sleep(200); // the push after it
     }
 
     private BigDecimal balanceInDatabase() {
@@ -249,6 +264,19 @@ class HomeIntegrationTest {
         JsonNode card = ok("/home").at("/dashboard/budgets/active/0");
         assertEquals(0, new BigDecimal("7000").compareTo(card.get("remainingAmount").decimalValue()), card.toString());
         assertEquals(0, new BigDecimal("3000").compareTo(card.get("spentAmount").decimalValue()), card.toString());
+    }
+
+    /** The list and the budget's own page must be able to say the same amount left. */
+    @Test
+    void theBudgetCardSaysHowMuchIsBeingSent() throws Exception {
+        JsonNode before = ok("/home").at("/dashboard/budgets/active/0");
+        assertEquals(0, BigDecimal.ZERO.compareTo(before.get("beingSent").decimalValue()), before.toString());
+        jdbc.update("UPDATE envelopes SET held_amount = 1500.50 WHERE budget_id IN (SELECT id FROM budgets WHERE user_id = ?)", customer.getId());
+
+        JsonNode card = ok("/home").at("/dashboard/budgets/active/0");
+        assertEquals(0, new BigDecimal("1500.50").compareTo(card.get("beingSent").decimalValue()), card.toString());
+        assertEquals(0, before.get("remainingAmount").decimalValue().compareTo(card.get("remainingAmount").decimalValue()), card.toString());
+        assertEquals(0, BigDecimal.ZERO.compareTo(card.get("spentAmount").decimalValue()), card.toString());
     }
 
     @Test

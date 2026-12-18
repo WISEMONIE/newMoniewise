@@ -31,7 +31,7 @@ public class SystemConfigService {
 
     private static final Logger logger = LoggerFactory.getLogger(SystemConfigService.class);
     private static final long CACHE_NANOS = Duration.ofSeconds(30).toNanos();
-    public static final BigDecimal DEFAULT_BUDGET_MIN_AMOUNT = new BigDecimal("5000");
+    public static final BigDecimal DEFAULT_BUDGET_MIN_AMOUNT = new BigDecimal("500");
 
     // ── Well-known config keys ─────────────────────────────────────────────────
     /** Active PSP: "PROVIDUS", "SECUREWAVE", or "RUBIES" */

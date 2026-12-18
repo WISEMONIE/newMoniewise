@@ -1,5 +1,7 @@
 package com.moniewise.moniewise_backend.config;
 
+import com.moniewise.moniewise_backend.service.SavingsNudgeRules;
+
 import com.moniewise.moniewise_backend.entity.SavingsGoal;
 import com.moniewise.moniewise_backend.enums.NotificationType;
 import com.moniewise.moniewise_backend.enums.SavingsStatus;
@@ -31,6 +33,7 @@ public class SavingsLifeCycleManager {
 
     private static final ZoneId LAGOS = ZoneId.of("Africa/Lagos");
     private static final int MORNING_HOUR = 7;
+    static final int SAVING_DAY_HOUR = 8;
     private static final int PAGE_SIZE = 100;
 
     private final SavingsGoalRepository savingsGoalRepository;
@@ -112,7 +115,9 @@ public class SavingsLifeCycleManager {
         long daysUntilMaturity = ChronoUnit.DAYS.between(today, goal.getMaturityDate());
         boolean createdToday = goal.getStartDate() != null && !today.isAfter(goal.getStartDate());
 
-        if (goal.isRemindWeek()
+        // A savings with its own "Remind me to save" choice gets that instead.
+        if (goal.getRemindEvery() == null
+                && goal.isRemindWeek()
                 && PrepReminderSchedule.due(daysUntilMaturity, today, goal.getStartDate(), goal.getLastPrepReminderDate())
                 && sendPrepPush(goal, daysUntilMaturity)) {
             goal.setLastPrepReminderDate(today);
@@ -139,6 +144,16 @@ public class SavingsLifeCycleManager {
             goal.setMaturityReminderSent(true);
         }
 
+        if (savingDayReminderDue(goal, today, ZonedDateTime.now(LAGOS).getHour())) {
+            BigDecimal saved = goal.getCurrentBalance() == null ? BigDecimal.ZERO : goal.getCurrentBalance();
+            if (sendMaturingSoonNotice(goal,
+                    SavingsNudgeRules.reminderTitle(goal.getRemindEvery(), today),
+                    SavingsNudgeRules.reminderMessage(goal.getName(), goal.getRemindAmount(), saved,
+                            goal.getTargetAmount()))) {
+                goal.setLastSaveReminderDate(today);
+            }
+        }
+
         if (!today.isBefore(goal.getMaturityDate())) {
             applyMaturity(goal);
         }
@@ -147,6 +162,24 @@ public class SavingsLifeCycleManager {
         if (goal.getUser() != null && goal.getUser().getId() != null) {
             savingsCacheService.evictUserSavingsCachesAfterCommit(goal.getUser().getId());
         }
+    }
+
+    /** "Remind me to save": the chosen day, from 8 AM, once, while the day is still ahead and the goal not reached. */
+    public static boolean savingDayReminderDue(SavingsGoal goal, LocalDate today, int hour) {
+        if (goal.getRemindEvery() == null || hour < SAVING_DAY_HOUR) {
+            return false;
+        }
+        if (today.equals(goal.getLastSaveReminderDate())) {
+            return false;
+        }
+        if (goal.getMaturityDate() == null || ChronoUnit.DAYS.between(today, goal.getMaturityDate()) <= 1) {
+            return false; // the day-before and unlock-day messages take over
+        }
+        BigDecimal saved = goal.getCurrentBalance() == null ? BigDecimal.ZERO : goal.getCurrentBalance();
+        if (goal.getTargetAmount() != null && saved.compareTo(goal.getTargetAmount()) >= 0) {
+            return false;
+        }
+        return SavingsNudgeRules.isSavingDay(goal.getRemindEvery(), goal.getRemindDay(), goal.getStartDate(), today);
     }
 
     private void applyDailyInterest(SavingsGoal goal) {

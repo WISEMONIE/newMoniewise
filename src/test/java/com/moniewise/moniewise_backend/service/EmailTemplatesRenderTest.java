@@ -109,6 +109,19 @@ class EmailTemplatesRenderTest {
     }
 
     @Test
+    void bvnServiceBackEmailSaysItPlainly() throws Exception {
+        Context c = sample(true);
+        NotificationService.fillBvnServiceBack(c, "Ada");
+        String html = engine().process("lifecycle-recovery", c);
+        String dir = System.getProperty("emailPreviewDir");
+        if (dir != null) Files.writeString(Path.of(dir, "bvn-service-back.html"), html);
+        assertTrue(html.contains("The BVN check is working again"));
+        assertTrue(html.contains("Open Wisemonie."));
+        assertFalse(html.contains("8012345678"), "no account number yet");
+        assertFalse(html.contains("${"));
+    }
+
+    @Test
     void withoutAnAppStoreLinkOnlyGooglePlayShows() {
         String html = engine().process("onboarding-reminder", sample(false));
         assertTrue(html.contains("play.google.com"));

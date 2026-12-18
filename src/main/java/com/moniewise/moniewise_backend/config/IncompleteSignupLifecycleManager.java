@@ -345,6 +345,7 @@ public class IncompleteSignupLifecycleManager {
         // but running it keeps the purge symmetric with the manual script)
         deleteByUserId("kyc_profiles", params);
         deleteByUserId("bvn_confirmations", params);
+        deleteByUserId("bvn_service_waiting", params);
         deleteByUserId("wallets", params);
         // No ON DELETE CASCADE. Leaving these rows makes the users delete fail.
         deleteByUserId("user_events", params);
