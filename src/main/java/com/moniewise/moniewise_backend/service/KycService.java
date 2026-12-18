@@ -5,6 +5,7 @@ import com.moniewise.moniewise_backend.dto.KycProfileResponseDto;
 import com.moniewise.moniewise_backend.dto.response.BvnVerificationResultDto;
 import com.moniewise.moniewise_backend.entity.KycProfile;
 import com.moniewise.moniewise_backend.exception.BvnFallbackIdentityRequiredException;
+import com.moniewise.moniewise_backend.exception.BvnProviderUnavailableException;
 import com.moniewise.moniewise_backend.entity.User;
 import com.moniewise.moniewise_backend.psp.rubies.RubiesGateway;
 import com.moniewise.moniewise_backend.repository.KycProfileRepository;
@@ -287,14 +288,30 @@ public class KycService {
             log.warn("[KYC] BVN already stored on another account — skipping provider for userId={}", userId);
             if (owner.get().isDeleted()) {
                 throw new IllegalArgumentException(
-                        "This BVN is linked to a permanently closed account and can't be used to sign up again. Please contact support if you need help.");
+                        CLOSED_ACCOUNT + " and can't be used to sign up again. Please contact support if you need help.");
             }
-            throw new IllegalArgumentException("This BVN is already linked to another account.");
+            throw new IllegalArgumentException(OTHER_ACCOUNT);
         }
         if (kycProfileRepository.existsByBvnAndUserIdNot(bvn, userId)) {
             log.warn("[KYC] BVN already stored on another KYC profile — skipping provider for userId={}", userId);
-            throw new IllegalArgumentException("This BVN is already linked to another account.");
+            throw new IllegalArgumentException(OTHER_ACCOUNT);
         }
+    }
+
+    private static final String OTHER_ACCOUNT = "This BVN is already linked to another account.";
+    private static final String CLOSED_ACCOUNT = "This BVN is linked to a permanently closed account";
+
+    /** True when our own records refused the BVN, so no BVN service was asked. */
+    static boolean refusedWithoutAsking(IllegalArgumentException refusal) {
+        String message = String.valueOf(refusal.getMessage());
+        return message.equals(OTHER_ACCOUNT) || message.startsWith(CLOSED_ACCOUNT);
+    }
+
+    /** One kind of "down", however the provider failed, so the customer always gets the same calm answer. */
+    private static BvnProviderUnavailableException down(RuntimeException error) {
+        return error instanceof BvnProviderUnavailableException
+                ? (BvnProviderUnavailableException) error
+                : new BvnProviderUnavailableException(error.getMessage(), error);
     }
 
     // ── Provider fallback ────────────────────────────────────────────────────
@@ -328,7 +345,7 @@ public class KycService {
                                                                  String dob,
                                                                  RuntimeException primaryError) {
         if (!rubiesBvnFallbackEnabled) {
-            throw primaryError;
+            throw down(primaryError);
         }
 
         String cleanFirstName = clean(firstName);
@@ -364,7 +381,7 @@ public class KycService {
         } catch (RuntimeException fallbackError) {
             primaryError.addSuppressed(fallbackError);
             log.error("[KYC] Rubies BVN fallback also failed: {}", fallbackError.getMessage());
-            throw primaryError;
+            throw down(primaryError);
         }
     }
 

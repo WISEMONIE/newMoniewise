@@ -186,7 +186,7 @@ public class WaitingPlanService {
         try {
             BudgetResponse budget = budgetService.createBudget(request, user.getEmail());
             markStarted(plan.getId(), budget.getId());
-            tell(user, budget.getId(), "Your plan has started",
+            tell(user, NotificationType.BUDGET_ACTIVATED, budget.getId(), "Your plan has started",
                     "'" + request.getName() + "' is set up. Your envelopes are ready.");
             logger.info("[WaitingPlan] plan {} started as budget {}", plan.getId(), budget.getId());
             return true;
@@ -219,7 +219,7 @@ public class WaitingPlanService {
         fresh.setRemindedAt(now);
         fresh.setUpdatedAt(now);
         plans.save(fresh);
-        tell(user, null, ReleaseCopy.naira(amount(funding.get("shortfall"))) + " more to start your plan",
+        tell(user, NotificationType.SPECIAL_ANNOUNCEMENT, null, ReleaseCopy.naira(amount(funding.get("shortfall"))) + " more to start your plan",
                 "Send it to your Wisemonie account number. Your plan starts by itself when it lands.");
     }
 
@@ -294,18 +294,19 @@ public class WaitingPlanService {
             p.setUpdatedAt(now());
             plans.save(p);
         });
-        tell(user, null, "We could not start your plan",
+        tell(user, NotificationType.SPECIAL_ANNOUNCEMENT, null, "We could not start your plan",
                 (reason == null || reason.isBlank() ? "Something in the plan needs a change." : reason)
                         + " Your money is still in your wallet. Open the app to fix the plan.");
     }
 
-    private void tell(User user, Long budgetId, String title, String message) {
+    /** The type decides whether it reaches the phone: SYSTEM would only sit in the in-app list. */
+    private void tell(User user, NotificationType type, Long budgetId, String title, String message) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("__title", title);
         payload.put("__message", message);
         payload.put("kind", "WAITING_PLAN");
         OutboxEvent event = new OutboxEvent();
-        event.setEventType(NotificationType.SYSTEM.name());
+        event.setEventType(type.name());
         event.setUserId(user.getId());
         event.setBudgetId(budgetId);
         event.setPayload(payload);

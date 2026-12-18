@@ -1473,6 +1473,51 @@ public class NotificationService {
         }
     }
 
+    /** The BVN check works again. False when it did not go out, so the caller can try later. */
+    public boolean sendBvnServiceBackEmail(String email, String firstName) {
+        if ("stub".equals(activeProfile) || mailSender == null) {
+            logger.info("[STUB] Sending BVN service back email");
+            return true;
+        }
+        try {
+            Context context = emailContext();
+            context.setVariable("logoUrl", logoUrl());
+            fillBvnServiceBack(context, firstName);
+            addAppDownloadContext(context);
+
+            MimeMessage mimeMessage = mailSender.createMimeMessage();
+            MimeMessageHelper helper = new MimeMessageHelper(mimeMessage, true);
+            setWisemonieSender(helper);
+            helper.setTo(email);
+            helper.setSubject(BVN_SERVICE_BACK_SUBJECT);
+            helper.setText(templateEngine.process("lifecycle-recovery", context), true);
+            attachLogo(helper);
+            mailSender.send(mimeMessage);
+            logger.info("Sent BVN service back email");
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to send BVN service back email", e);
+            return false;
+        }
+    }
+
+    static final String BVN_SERVICE_BACK_SUBJECT = "The BVN check is back. You can open your account now";
+
+    static void fillBvnServiceBack(Context context, String firstName) {
+        context.setVariable("firstName", firstName);
+        context.setVariable("headline", "The BVN check is working again");
+        context.setVariable("introParagraph", "When you tried to open your account, our partner's BVN service "
+                + "had a problem. It is fixed now. Thank you for being patient.");
+        context.setVariable("insightParagraph", "You can finish opening your account today.");
+        context.setVariable("hasFundingDetails", false);
+        context.setVariable("actionTitle", "Do this next");
+        context.setVariable("actionItems", List.of("Open Wisemonie.", "Confirm your BVN details.",
+                "Get your account number."));
+        context.setVariable("trustNote", "Your BVN only proves it's you. It can't move your money.");
+        context.setVariable("footerNote", "Only enter your BVN inside the Wisemonie app. "
+                + "We never ask for it by email or phone call.");
+    }
+
     private String lifecycleRecoverySubject(LifecycleRecoveryType type) {
         return switch (type) {
             case NO_WALLET -> "Your Wisemonie wallet was not created yet";

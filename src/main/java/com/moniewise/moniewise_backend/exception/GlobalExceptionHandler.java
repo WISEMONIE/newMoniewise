@@ -58,6 +58,7 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
                 "status", HttpStatus.SERVICE_UNAVAILABLE.value(),
                 "code", BvnProviderUnavailableException.CODE,
+                "willTell", ex.isWillTell(),
                 "error", BvnProviderUnavailableException.CLIENT_MESSAGE,
                 "message", BvnProviderUnavailableException.CLIENT_MESSAGE,
                 "timestamp", LocalDateTime.now().toString()

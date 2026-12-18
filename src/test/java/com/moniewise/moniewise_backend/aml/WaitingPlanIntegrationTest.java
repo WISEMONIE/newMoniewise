@@ -149,6 +149,8 @@ class WaitingPlanIntegrationTest {
         WaitingPlan p = plans.findFirstByUserIdAndStatusOrderByCreatedAtDesc(user.getId(), "STARTED").orElseThrow();
         assertNotNull(p.getStartedBudgetId());
         assertEquals(List.of("Your plan has started"), pushTitles());
+        assertEquals("BUDGET_ACTIVATED", jdbc.queryForObject("SELECT event_type FROM outbox_events WHERE user_id = ? "
+                + "AND payload->>'kind' = 'WAITING_PLAN'", String.class, user.getId()), "a type that reaches the phone");
         Map<String, Object> after = service.current(user.getEmail());
         assertEquals("STARTED", after.get("status"), "the app sees that it started");
         assertEquals(p.getStartedBudgetId(), after.get("budgetId"));
