@@ -168,6 +168,16 @@ public class AiInsightService {
             logger.warn("[Monnie] Redis read failed — will build fresh: {}", e.getMessage());
         }
 
+        // ── Before the first budget ───────────────────────────────────────────
+        // Not kept in Redis: the moment they open the account or add money, the
+        // message must move on with them.
+        try {
+            AiDashboardNextActionResponse firstStep = firstStep(email);
+            if (firstStep != null) return firstStep;
+        } catch (Exception e) {
+            logger.warn("[Monnie] First-step check failed: {}", e.getMessage());
+        }
+
         // ── Build context ─────────────────────────────────────────────────────
         DashboardActionContext context;
         try {
@@ -237,6 +247,18 @@ public class AiInsightService {
         }
 
         return result;
+    }
+
+    private AiDashboardNextActionResponse firstStep(String email) {
+        User user = userService.findByEmail(email);
+        if (budgetRepository.existsByUserId(user.getId())) return null;
+        Optional<Wallet> wallet = walletRepository.findByUserId(user.getId());
+        boolean hasMoney = wallet.map(Wallet::getBalance).filter(b -> b.signum() > 0).isPresent();
+        Object first = user.getProfileData() == null ? null : user.getProfileData().get("firstName");
+        String name = first != null && !first.toString().isBlank() ? first.toString().trim()
+                : user.getName() == null ? "" : user.getName().trim().split("\\s+")[0];
+        return MonnieFirstSteps.forPerson(name,
+                wallet.filter(WalletOpeningService::hasFundingAccount).isPresent(), hasMoney, false);
     }
 
     /**

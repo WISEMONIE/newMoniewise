@@ -793,6 +793,17 @@ public class NotificationService {
                 && url.trim().length() <= 1000;
     }
 
+    /** For the web app: our logo instead of a browser bell, and straight away even when the phone is asleep. */
+    static WebpushConfig webpushConfig(long ttlMs) {
+        return WebpushConfig.builder()
+                .putHeader("Urgency", "high")
+                .putHeader("TTL", String.valueOf(Math.max(60, ttlMs / 1000)))
+                .setNotification(WebpushNotification.builder()
+                        .setIcon("https://web.wisemonie.app/icons/Icon-192.png")
+                        .build())
+                .build();
+    }
+
     /**
      * @param imageUrl optional picture. Android shows it itself when the app is
      *                 in the background. iOS needs mutable-content plus the
@@ -870,7 +881,8 @@ public class NotificationService {
                     .setToken(fcmToken)
                     .setNotification(notificationPayload)
                     .setAndroidConfig(androidConfig)
-                    .setApnsConfig(apnsConfig);
+                    .setApnsConfig(apnsConfig)
+                    .setWebpushConfig(webpushConfig(ttlMs));
 
             // Data Payload for Flutter navigation
             messageBuilder.putData("click_action", "FLUTTER_NOTIFICATION_CLICK");

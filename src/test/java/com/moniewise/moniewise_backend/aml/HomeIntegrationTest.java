@@ -239,6 +239,34 @@ class HomeIntegrationTest {
         }
     }
 
+    /** Monnie moves on the moment they do: nothing here may come from a saved copy. */
+    @Test
+    void monnieSpeaksToTheStepANewPersonIsOn() throws Exception {
+        User person = newUser("NEW PERSON");
+        person.getProfileData().put("firstName", "Bisi");
+        users.saveAndFlush(person);
+        String bearer = signIn(person);
+        assertEquals("Bisi, open your account", monnie(bearer).get("title").asText());
+
+        giveWallet(person, "8" + ThreadLocalRandom.current().nextLong(100_000_000L, 999_999_999L), "0");
+        JsonNode fund = monnie(bearer);
+        assertEquals("stage_money", fund.get("source").asText());
+        assertEquals("fund_wallet", fund.get("actionType").asText());
+
+        jdbc.update("UPDATE wallets SET balance = 700 WHERE user_id = ?", person.getId());
+        JsonNode plan = monnie(bearer);
+        assertEquals("stage_budget", plan.get("source").asText());
+        assertEquals(3, plan.get("variants").size());
+
+        assertFalse(monnie(token).get("source").asText().startsWith("stage_"), "has a budget already");
+    }
+
+    private JsonNode monnie(String bearer) throws Exception {
+        MockHttpServletResponse r = call("/ai/dashboard-next-action", bearer);
+        assertEquals(200, r.getStatus());
+        return json.readTree(r.getContentAsString());
+    }
+
     @Test
     void theBalanceIsCurrentAfterMoneyMoves() throws Exception {
         ok("/home");
