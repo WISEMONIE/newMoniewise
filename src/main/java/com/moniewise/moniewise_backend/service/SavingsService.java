@@ -1098,6 +1098,11 @@ public class SavingsService {
         }
 
         @Override
+        public BigDecimal feesPaid() {
+            return flatFee;
+        }
+
+        @Override
         public void check() {
             savingsTx().executeWithoutResult(status -> whatIsLeftOf(savingsGoalRepository.findById(goalId)));
         }

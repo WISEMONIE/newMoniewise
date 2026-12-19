@@ -1537,6 +1537,9 @@ public class WalletService {
     public interface MoneySource {
         Long id();
 
+        /** The fees the pot pays itself. The fee reserve must not pay these a second time. */
+        BigDecimal feesPaid();
+
         /** Throws when the pot cannot pay. Called before the bank is asked anything. */
         void check();
 
@@ -1713,9 +1716,11 @@ public class WalletService {
         // deduct totalDebit from wallet without modification. On transfer failure
         // markWithdrawalFailed() credits totalDebit back — the reserve portion
         // stays in the wallet, which is correct (user's money either way).
+        // Savings brings its own flat fee, so the reserve only pays what that leaves: stamp duty.
+        BigDecimal feesToCover = source == null ? totalFees : totalFees.subtract(source.feesPaid());
         BigDecimal cover = BigDecimal.ZERO;
         try {
-            cover = feeReserveService.coverFeesFromReserve(userId, totalFees);
+            cover = feeReserveService.coverFeesFromReserve(userId, feesToCover);
         } catch (Exception e) {
             logger.warn("[FeeReserve] Reserve fee cover failed for user {} — fees from wallet only", userId, e);
         }
@@ -1845,6 +1850,25 @@ public class WalletService {
      * <p>Rubies wallets use the markup-fee tiers. Legacy wallets use the flat withdrawal fee.
      * Frontend should call this before showing the confirmation screen.
      */
+    /** Stamp duty on a bank transfer from savings. The savings does not pay it: the fee reserve does, then the wallet. */
+    public record DutyBesideSavings(BigDecimal amount, String paidFrom) {
+    }
+
+    /** Same order as {@link #processWithdrawal}: the fee reserve first, the wallet for the rest. */
+    public DutyBesideSavings stampDutyBesideSavings(Long userId, BigDecimal amount) {
+        Wallet wallet = walletRepository.findByUserId(userId).orElse(null);
+        BigDecimal duty = wallet != null && RubiesGateway.PROVIDER_NAME.equalsIgnoreCase(wallet.getProviderName())
+                ? markupCalculatorService.calculateStampDuty(amount)
+                : BigDecimal.ZERO;
+        if (duty.signum() <= 0) {
+            return new DutyBesideSavings(BigDecimal.ZERO, "NONE");
+        }
+        var reserve = feeReserveService.getReserve(userId);
+        BigDecimal kept = reserve == null || reserve.getBalance() == null ? BigDecimal.ZERO : reserve.getBalance();
+        return new DutyBesideSavings(duty,
+                kept.signum() <= 0 ? "WALLET" : kept.compareTo(duty) >= 0 ? "FEE_RESERVE" : "FEE_RESERVE_AND_WALLET");
+    }
+
     public WithdrawalQuoteResponse quoteWithdrawal(BigDecimal amount, Long userId) {
         return quoteWithdrawal(amount, userId, false);
     }
