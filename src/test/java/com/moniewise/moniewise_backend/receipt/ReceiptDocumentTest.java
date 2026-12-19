@@ -49,7 +49,9 @@ class ReceiptDocumentTest {
         assertTrue(text.contains("26.00"), text);
         assertTrue(text.contains("7.50"), text);
         assertTrue(text.contains("TRF-ADA-1001"), text);
-        assertTrue(text.contains("Secured by Wisemonie"), text);
+        assertTrue(text.contains("wisemonie.app"), text);
+        assertTrue(text.indexOf("From") < text.indexOf("Ada Okonkwo"), text);
+        assertTrue(text.indexOf("Ada Okonkwo") < text.indexOf("Chinedu Adeyemi"), text);
         assertFalse(text.contains("0123456789"), text);
 
         byte[] png = ReceiptDocument.png(pdf);
@@ -61,7 +63,7 @@ class ReceiptDocumentTest {
         BufferedImage image = ImageIO.read(new ByteArrayInputStream(png));
         assertNotNull(image);
         assertEquals(960, image.getWidth());
-        assertEquals(0xFFFFFF, image.getRGB(2, 2) & 0xFFFFFF);
+        assertEquals(0xEDF4F0, image.getRGB(2, image.getHeight() - 3) & 0xFFFFFF);
     }
 
     @Test
@@ -86,6 +88,36 @@ class ReceiptDocumentTest {
         assertFalse(text.contains("Fee"), text);
         assertFalse(text.contains("Stamp duty"), text);
         assertTrue(text.contains("\u2014") || text.contains("-"), text);
+    }
+
+    /** A long name goes onto more lines, and everything stays on the page. */
+    @Test
+    void longNamesAndBigAmountsFit() throws Exception {
+        String from = "Oluwaseun Abdulrahman Chukwuemeka-Johnson";
+        String to = "Supercalifragilisticexpialidociousenterprisesnigerialimited";
+        byte[] pdf = ReceiptDocument.pdf(new ReceiptDocument.Slip(from, to, "Guaranty Trust Bank", "0123....6789",
+                new BigDecimal("999999999.99"), new BigDecimal("200"), new BigDecimal("50"), "Pending",
+                ReceiptDocument.Tone.PENDING, "4 Mar 2026, 3:05 PM",
+                "WALLET-BANK-20261219-074200-9f3c2b7e51aa4d0b", "Transfer receipt"));
+        String joined = text(pdf).replaceAll("\\s", "");
+        assertTrue(joined.contains(from.replace(" ", "")), joined);
+        assertTrue(joined.contains(to), joined);
+        assertTrue(joined.contains("999,999,999.99"), joined);
+        assertTrue(joined.contains("9f3c2b7e51aa4d0b"), joined);
+        try (PDDocument document = PDDocument.load(pdf)) {
+            assertEquals(1, document.getNumberOfPages());
+            float width = document.getPage(0).getMediaBox().getWidth();
+            float height = document.getPage(0).getMediaBox().getHeight();
+            new PDFTextStripper() {
+                @Override
+                protected void writeString(String line, java.util.List<org.apache.pdfbox.text.TextPosition> letters) {
+                    for (var letter : letters) {
+                        assertTrue(letter.getXDirAdj() >= 16 && letter.getXDirAdj() + letter.getWidthDirAdj() <= width - 16, line);
+                        assertTrue(letter.getYDirAdj() > 0 && letter.getYDirAdj() < height, line);
+                    }
+                }
+            }.getText(document);
+        }
     }
 
     private static String text(byte[] pdf) throws Exception {
