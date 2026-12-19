@@ -13,6 +13,7 @@ import com.moniewise.moniewise_backend.security.AuthenticatedUserHolder;
 import com.moniewise.moniewise_backend.service.MarkupCalculatorService;
 import com.moniewise.moniewise_backend.service.SavingsService;
 import com.moniewise.moniewise_backend.service.UserService;
+import com.moniewise.moniewise_backend.service.WalletService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -35,14 +36,17 @@ public class SavingsController {
     private final UserService userService;
     private final MarkupCalculatorService markupCalculatorService;
     private final AuthenticatedUserHolder userHolder;
+    private final WalletService walletService;
 
     public SavingsController(SavingsService savingsService, UserService userService,
                              MarkupCalculatorService markupCalculatorService,
-                             AuthenticatedUserHolder userHolder) {
+                             AuthenticatedUserHolder userHolder,
+                             WalletService walletService) {
         this.savingsService = savingsService;
         this.userService = userService;
         this.markupCalculatorService = markupCalculatorService;
         this.userHolder = userHolder;
+        this.walletService = walletService;
     }
 
     private User currentUser(String email) {
@@ -274,19 +278,24 @@ public class SavingsController {
     /**
      * GET: Fee quote for a savings→bank transfer.
      * Flat fee: ₦100 (< ₦50k) or ₦200 (≥ ₦50k). Fee comes from the pot.
+     * Stamp duty does not: it is told apart and is not in totalDebit, which is what leaves the pot.
      */
     @GetMapping("/quote-bank-transfer")
-    public ResponseEntity<?> quoteBankTransfer(@RequestParam BigDecimal amount) {
+    public ResponseEntity<?> quoteBankTransfer(@RequestParam BigDecimal amount, Principal principal) {
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             return ResponseEntity.badRequest().body("Amount must be positive");
         }
         BigDecimal flatFee = SavingsService.savingsBankTransferFee(amount);
         BigDecimal nipFee  = markupCalculatorService.calculateNipFee(amount);
         BigDecimal totalDebit = amount.add(flatFee);
+        WalletService.DutyBesideSavings duty =
+                walletService.stampDutyBesideSavings(currentUser(principal.getName()).getId(), amount);
         return ResponseEntity.ok(Map.of(
                 "transferAmount", amount,
                 "fee", flatFee,
                 "bankCharge", nipFee,
+                "stampDuty", duty.amount(),
+                "stampDutyFrom", duty.paidFrom(),
                 "totalDebit", totalDebit,
                 "recipientReceives", amount,
                 "message", String.format("Send ₦%,.2f · Fee ₦%,.2f · Total from pot ₦%,.2f",
