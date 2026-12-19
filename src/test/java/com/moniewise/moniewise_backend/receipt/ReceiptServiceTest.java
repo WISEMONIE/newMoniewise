@@ -117,6 +117,7 @@ class ReceiptServiceTest {
 
     @Test
     void anOwnedTransferMatchesTheScreenAndMasksTheAccount() throws Exception {
+        ada();
         when(transactionLogRepository.findById(44L)).thenReturn(Optional.of(transfer()));
         salary();
 
@@ -126,7 +127,8 @@ class ReceiptServiceTest {
         assertTrue(file.filename().equals("wisemonie-receipt-TRF-ADA-1001.pdf"));
         assertTrue(new String(file.bytes(), 0, 5).startsWith("%PDF"));
         assertTrue(text.contains("Transfer receipt"), text);
-        assertTrue(text.indexOf("Salary") < text.indexOf("Chinedu Adeyemi"), text);
+        assertTrue(text.indexOf("Ada Okonkwo") < text.indexOf("Chinedu Adeyemi"), text);
+        assertFalse(text.contains("Salary"), "a private envelope name is not shared: " + text);
         assertTrue(text.contains("Opay"), text);
         assertTrue(text.contains("0123....6789"), text);
         assertFalse(text.contains("0123456789"), text);
@@ -134,7 +136,6 @@ class ReceiptServiceTest {
         assertTrue(text.contains("7.50"), text);
         assertTrue(text.contains("Successful"), text);
         assertTrue(text.contains("4 Mar 2026, 3:05 PM"), text);
-        verifyNoInteractions(userRepository);
     }
 
     @Test
@@ -167,7 +168,8 @@ class ReceiptServiceTest {
     }
 
     @Test
-    void aReversedTransferSwapsThePartiesAndOmitsTheFee() throws Exception {
+    void aFailedTransferKeepsThePartiesAndOmitsTheFee() throws Exception {
+        ada();
         TransactionLog log = transfer();
         log.setStatus(TransactionStatus.REVERSED);
         when(transactionLogRepository.findById(44L)).thenReturn(Optional.of(log));
@@ -176,7 +178,7 @@ class ReceiptServiceTest {
         String text = text(service.render(44L, 7L, false).bytes());
 
         assertTrue(text.contains("Failed"), text);
-        assertTrue(text.indexOf("Chinedu Adeyemi") < text.indexOf("Salary"), text);
+        assertTrue(text.indexOf("Ada Okonkwo") < text.indexOf("Chinedu Adeyemi"), text);
         assertFalse(text.contains("26.00"), text);
         assertFalse(text.contains("7.50"), text);
     }
@@ -296,6 +298,34 @@ class ReceiptServiceTest {
         assertTrue(purchase.contains("Purchase receipt"), purchase);
         assertTrue(purchase.contains("MTN 0801....5678"), purchase);
         assertFalse(purchase.contains("08012345678"), purchase);
+    }
+
+    @Test
+    void savingsSentToAFriendNamesBothPeople() throws Exception {
+        TransactionLog log = transfer();
+        log.setTransactionType(TransactionType.SAVINGS_WITHDRAWAL);
+        log.setAmount(new BigDecimal("-900"));
+        log.setSourceEnvelopeId(null);
+        log.setExternalAccountName(null);
+        log.setExternalAccountNumber(null);
+        log.setExternalBankName(null);
+        log.setCounterpartyUserId(9L);
+        User friend = new User();
+        friend.setProfileData(Map.of("name", "Chinedu Adeyemi"));
+        when(transactionLogRepository.findById(44L)).thenReturn(Optional.of(log));
+        when(userRepository.findById(9L)).thenReturn(Optional.of(friend));
+        ada();
+
+        String text = text(service.render(44L, 7L, false).bytes());
+
+        assertTrue(text.indexOf("Ada Okonkwo") < text.indexOf("Chinedu Adeyemi"), text);
+        assertFalse(text.contains("MonieWise Account"), text);
+    }
+
+    private void ada() {
+        User ada = new User();
+        ada.setProfileData(Map.of("name", "Ada Okonkwo"));
+        when(userRepository.findById(7L)).thenReturn(Optional.of(ada));
     }
 
     private static TransactionLog transfer() {

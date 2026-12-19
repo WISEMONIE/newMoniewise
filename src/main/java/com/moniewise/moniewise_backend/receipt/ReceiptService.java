@@ -2,6 +2,7 @@ package com.moniewise.moniewise_backend.receipt;
 
 import com.moniewise.moniewise_backend.entity.TransactionLog;
 import com.moniewise.moniewise_backend.enums.TransactionStatus;
+import com.moniewise.moniewise_backend.enums.TransactionType;
 import com.moniewise.moniewise_backend.exception.EntityNotFoundException;
 import com.moniewise.moniewise_backend.repository.TransactionLogRepository;
 import com.moniewise.moniewise_backend.service.TransactionPresentation;
@@ -113,7 +114,22 @@ public class ReceiptService {
                 log, TransactionPresentation.Names.RECEIPT);
         Status status = statusOf(log.getStatus());
         String account = maskAccount(display.accountNumber());
-        String recipient = maskSharedText(display.recipient(), "Wisemonie");
+        String from = display.sender();
+        String to = display.recipient();
+        if (sentToSomeone(log)) {
+            // The screen turns the two round when the money came back. The receipt says Failed instead,
+            // so it never looks as if the other person sent something.
+            boolean turned = TransactionPresentation.isReversed(log.getStatus())
+                    && log.getTransactionType() != TransactionType.ENVELOPE_TO_USER
+                    && log.getTransactionType() != TransactionType.WALLET_TO_USER
+                    && log.getTransactionType() != TransactionType.SAVINGS_WITHDRAWAL;
+            String source = turned ? to : from;
+            to = turned ? from : to;
+            // Whoever gets this receipt should see who sent it, not the name of a private envelope.
+            String person = presentation.personName(log.getUserId());
+            from = person != null ? person : source;
+        }
+        String recipient = maskSharedText(to, "Wisemonie");
         if (account != null && account.equals(recipient)) {
             recipient = "External Account";
         }
@@ -122,7 +138,7 @@ public class ReceiptService {
         BigDecimal stampDuty = display.stampDuty() != null && display.stampDuty().compareTo(BigDecimal.ZERO) > 0
                 ? display.stampDuty() : null;
         return new ReceiptDocument.Slip(
-                maskSharedText(display.sender(), "Wisemonie"),
+                maskSharedText(from, "Wisemonie"),
                 recipient,
                 clean(display.bankName()),
                 account,
@@ -134,6 +150,15 @@ public class ReceiptService {
                 formatWhen(log.getCreatedAt()),
                 display.reference(),
                 display.heading());
+    }
+
+    private static boolean sentToSomeone(TransactionLog log) {
+        TransactionType type = log.getTransactionType();
+        return type != null && switch (type) {
+            case ENVELOPE_TO_EXTERNAL, WALLET_WITHDRAWAL, ENVELOPE_TO_USER, WALLET_TO_USER -> true;
+            case SAVINGS_WITHDRAWAL -> log.getCounterpartyUserId() != null;
+            default -> false;
+        };
     }
 
     /**

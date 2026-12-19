@@ -179,6 +179,12 @@ public class TransferOnceService {
                 .orElseGet(() -> new Answer(State.NOT_FOUND, null));
     }
 
+    /** The history row of this person's transfer. Empty when there is none. */
+    @Transactional(readOnly = true)
+    public java.util.Optional<Long> historyId(Long userId, String code) {
+        return codes.findByUserIdAndCode(userId, checked(code)).map(TransferCode::getLogId);
+    }
+
     /**
      * The app has waited long enough. If the transfer never reached us, its code is closed, so a request
      * still travelling on a bad line is refused when it arrives. If it did reach us, nothing changes.

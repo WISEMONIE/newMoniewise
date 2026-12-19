@@ -141,6 +141,15 @@ public class TransactionPresentation {
                 sender = sourceName;
                 recipient = purchaseRecipient(transaction.getDescription());
                 break;
+            case SAVINGS_WITHDRAWAL:
+                sender = "Savings";
+                recipient = transaction.getCounterpartyUserId() != null
+                        ? counterpartyName(transaction, names) : "Main Wallet";
+                break;
+            case USER_TO_USER:
+                sender = debit ? "Main Wallet" : counterpartyName(transaction, names);
+                recipient = debit ? counterpartyName(transaction, names) : "Main Wallet";
+                break;
             default:
                 sender = "MonieWise Account";
                 recipient = "MonieWise Account";
@@ -348,6 +357,16 @@ public class TransactionPresentation {
             return user.getEmail().split("@")[0];
         }
         return "Wisemonie User";
+    }
+
+    /** The name on the person's profile, or null. Never their email. */
+    public String personName(Long userId) {
+        return userRepository.findById(userId)
+                .map(User::getProfileData)
+                .map(profile -> profile.get("name"))
+                .filter(String.class::isInstance).map(String.class::cast)
+                .filter(name -> !name.isBlank())
+                .orElse(null);
     }
 
     private String providerName(TransactionLog transaction) {
