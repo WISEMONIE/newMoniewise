@@ -1,6 +1,9 @@
 package com.moniewise.moniewise_backend.utils;
 
+import org.apache.catalina.connector.ClientAbortException;
+
 import java.io.EOFException;
+import java.io.IOException;
 import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
 import java.util.Locale;
@@ -48,6 +51,29 @@ public final class ExceptionClassifier {
                 return true;
             }
             current = current.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * The app was closed or lost its network before our answer reached it. Only the line to the app
+     * counts: "Broken pipe" on the line to a bank is a different thing and must stay an error. The
+     * words are the same, so we look at whether it happened while writing our answer.
+     */
+    public static boolean isClientGone(Throwable throwable) {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current instanceof ClientAbortException) return true;
+            if (current instanceof IOException && happenedWritingOurAnswer(current)) return true;
+        }
+        return false;
+    }
+
+    private static boolean happenedWritingOurAnswer(Throwable fault) {
+        // Where it was thrown: on the socket to the app, called by Tomcat's response buffer.
+        boolean socket = false;
+        for (StackTraceElement step : fault.getStackTrace()) {
+            if (step.getClassName().startsWith("org.apache.coyote.http11.Http11OutputBuffer")) socket = true;
+            if (step.getClassName().equals("org.apache.catalina.connector.OutputBuffer")) return socket;
         }
         return false;
     }

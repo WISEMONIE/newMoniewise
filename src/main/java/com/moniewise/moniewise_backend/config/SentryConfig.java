@@ -23,7 +23,15 @@ public class SentryConfig {
 
     @Bean
     public SentryOptions.BeforeSendCallback transientDatabaseDisconnectFilter() {
-        return (event, hint) -> isTransientDatabaseDisconnect(event, hint) ? null : event;
+        return (event, hint) -> isClientGone(event, hint) || isTransientDatabaseDisconnect(event, hint) ? null : event;
+    }
+
+    private boolean isClientGone(SentryEvent event, Hint hint) {
+        if (event != null && ExceptionClassifier.isClientGone(unwrapSentryThrowable(event.getThrowable()))) {
+            return true;
+        }
+        ILoggingEvent logged = loggingEventFromHint(hint);
+        return logged != null && ExceptionClassifier.isClientGone(throwableFrom(logged.getThrowableProxy()));
     }
 
     private boolean isTransientDatabaseDisconnect(SentryEvent event, Hint hint) {
