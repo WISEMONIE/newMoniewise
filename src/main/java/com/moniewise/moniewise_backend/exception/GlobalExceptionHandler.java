@@ -262,6 +262,10 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleGeneric(Exception ex, WebRequest request) {
+        if (ExceptionClassifier.isClientGone(ex)) {
+            logger.info("The app left before our answer on {}", request.getDescription(false));
+            return null; // nobody is there to read an answer
+        }
         if (ExceptionClassifier.isTransientConnectionError(ex)) {
             return handleDatabaseTemporarilyUnavailable(ex, request);
         }
